@@ -57,7 +57,7 @@ DEFAULT_BOUNDS = {
     "iota": {"low": 0.0, "high": np.pi, "method": "Transform"},
     "phi0": {"low": 0.0, "high": np.pi},
     "phi21": {"low": 0.0, "high": 2 * np.pi},
-    "phi22": {"low": 0.0, "high": np.pi},
+    "phi22": {"low": 0.0, "high": 2 * np.pi},
     "q22": {"low": 0.0},
     "hplus": {"low": 0.0},
     "hcross": {"low": 0.0},
