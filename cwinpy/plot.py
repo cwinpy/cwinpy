@@ -542,6 +542,22 @@ class Plot:
             if isinstance(value, Result)
         }
 
+        # check for samples outside the default bounds
+        self._outside_bounds = {
+            param: any(
+                [
+                    np.min(self._samples[det][param])
+                    < DEFAULT_BOUNDS.get(param, {}).get("low", -np.inf)
+                    or np.min(self._samples[det][param])
+                    > DEFAULT_BOUNDS.get(param, {}).get("high", np.inf)
+                    for det in self._samples
+                ]
+            )
+            if len(self._samples) > 0
+            else False
+            for param in self.parameters
+        }
+
         # get Grid posteriors
         self._grids = {
             label: [value, value.ln_evidence]  # store grid and log evidence
@@ -689,7 +705,7 @@ class Plot:
                     ax,
                     self.parameters[0],
                     axis="x",
-                    no_default=self.parameters[0].startswith(("psi", "phi")),
+                    no_default=self._outside_bounds[self.parameters[0]],
                 )
 
             # add injection values
@@ -724,7 +740,7 @@ class Plot:
                             ax,
                             param,
                             axis=axis,
-                            no_default=param.startswith(("psi", "phi")),
+                            no_default=self._outside_bounds[param],
                         )
 
         self.fig = fig
@@ -1160,6 +1176,8 @@ class Plot:
         if "plot_percentile" not in kwargs:
             plotkwargs["plot_percentile"] = False
 
+        outside_defaults = [False for _ in range(self._num_parameters)]
+
         # get values for each parameter to set figure axes extents
         extents = plotkwargs.pop("range", plotkwargs.pop("extent", {}))
         if isinstance(extents, (list, tuple)):
@@ -1170,7 +1188,7 @@ class Plot:
         elif isinstance(extents, dict):
             ranges = []
 
-            for param in self.parameters:
+            for i, param in enumerate(self.parameters):
                 if param not in extents:
                     # use extent of the data
                     ranges.append(
@@ -1185,6 +1203,12 @@ class Plot:
                     )
                 else:
                     ranges.append(extents[param])
+
+                if param in DEFAULT_BOUNDS and (
+                    ranges[-1][0] < DEFAULT_BOUNDS[param].get("low", -np.inf)
+                    or ranges[-1][1] > DEFAULT_BOUNDS[param].get("high", np.inf)
+                ):
+                    outside_defaults[i] = True
 
             extents = ranges
 
@@ -1224,7 +1248,7 @@ class Plot:
                         self.parameters[i],
                         axis="x",
                         lims=extents[i],
-                        no_default=self.parameters[i].startswith(("psi", "phi")),
+                        no_default=self._outside_bounds[self.parameters[i]],
                     )
 
                     if i != j:
@@ -1234,7 +1258,7 @@ class Plot:
                             self.parameters[i],
                             axis="y",
                             lims=extents[i],
-                            no_default=self.parameters[i].startswith(("psi", "phi")),
+                            no_default=self._outside_bounds[self.parameters[i]],
                         )
 
                 # set y-axis limits for diagonal plots
