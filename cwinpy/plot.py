@@ -685,7 +685,12 @@ class Plot:
 
             # set figure bounds if outside defaults
             if self.parameters[0] in DEFAULT_BOUNDS:
-                _set_axes_limits(ax, self.parameters[0], axis="x")
+                _set_axes_limits(
+                    ax,
+                    self.parameters[0],
+                    axis="x",
+                    no_default=self.parameters[0].startswith(("psi", "phi")),
+                )
 
             # add injection values
             if self.injection_parameters is not None:
@@ -715,7 +720,12 @@ class Plot:
                 # set figure bounds if outside defaults
                 for param, axes, axis in zip(params, [[a1, a2], [a2, a3]], order):
                     for ax in axes:
-                        _set_axes_limits(ax, param, axis=axis)
+                        _set_axes_limits(
+                            ax,
+                            param,
+                            axis=axis,
+                            no_default=param.startswith(("psi", "phi")),
+                        )
 
         self.fig = fig
         return self.fig
@@ -1214,6 +1224,7 @@ class Plot:
                         self.parameters[i],
                         axis="x",
                         lims=extents[i],
+                        no_default=self.parameters[i].startswith(("psi", "phi")),
                     )
 
                     if i != j:
@@ -1223,6 +1234,7 @@ class Plot:
                             self.parameters[i],
                             axis="y",
                             lims=extents[i],
+                            no_default=self.parameters[i].startswith(("psi", "phi")),
                         )
 
                 # set y-axis limits for diagonal plots
@@ -1426,7 +1438,7 @@ class Plot:
         return self.credible_interval(parameter, interval=[bound])
 
 
-def _set_axes_limits(ax, parameter, axis="x", lims=None):
+def _set_axes_limits(ax, parameter, axis="x", lims=None, no_default: bool = False):
     """
     Define the limits of an axis range using the current limits or the default
     bounds if current limits are outside those bounds.
@@ -1435,7 +1447,7 @@ def _set_axes_limits(ax, parameter, axis="x", lims=None):
     if lims is None:
         lims = list(ax.get_xlim()) if axis == "x" else list(ax.get_ylim())
 
-    if parameter in DEFAULT_BOUNDS:
+    if parameter in DEFAULT_BOUNDS and not no_default:
         if "low" in DEFAULT_BOUNDS[parameter]:
             low = DEFAULT_BOUNDS[parameter]["low"]
             if lims[0] < low:
