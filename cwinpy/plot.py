@@ -775,11 +775,13 @@ class Plot:
                 kde_kwargs["xlow"] = (
                     DEFAULT_BOUNDS[param]["low"]
                     if "low" in DEFAULT_BOUNDS[param]
+                    and not self._outside_bounds[param]
                     else None
                 )
                 kde_kwargs["xhigh"] = (
                     DEFAULT_BOUNDS[param]["high"]
                     if "high" in DEFAULT_BOUNDS[param]
+                    and not self._outside_bounds[param]
                     else None
                 )
                 kde_kwargs["method"] = (
