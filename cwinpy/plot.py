@@ -548,7 +548,7 @@ class Plot:
                 [
                     np.min(self._samples[det][param])
                     < DEFAULT_BOUNDS.get(param, {}).get("low", -np.inf)
-                    or np.min(self._samples[det][param])
+                    or np.max(self._samples[det][param])
                     > DEFAULT_BOUNDS.get(param, {}).get("high", np.inf)
                     for det in self._samples
                 ]
