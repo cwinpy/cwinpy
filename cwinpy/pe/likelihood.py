@@ -749,8 +749,8 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                                     * (mc.real * mb.real + mc.imag * mb.imag)
                                     + prods["TcdotSl"][i]
                                     * (mc.real * ml.real + mc.imag * ml.imag)
-                                    + prods["VxdotVy"][i] * (mx.real * my.real)
-                                    + (mx.imag * my.imag)
+                                    + prods["VxdotVy"][i]
+                                    * (mx.real * my.real + mx.imag * my.imag)
                                     + prods["VxdotSb"][i]
                                     * (mx.real * mb.real + mx.imag * mb.imag)
                                     + prods["VxdotSl"][i]
@@ -921,8 +921,8 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                             * (mc.real * mb.real + mc.imag * mb.imag)
                             + productsreal["TcdotSl"][i]
                             * (mc.real * ml.real + mc.imag * ml.imag)
-                            + productsreal["VxdotVy"][i] * (mx.real * my.real)
-                            + (mx.imag * my.imag)
+                            + productsreal["VxdotVy"][i]
+                            * (mx.real * my.real + mx.imag * my.imag)
                             + productsreal["VxdotSb"][i]
                             * (mx.real * mb.real + mx.imag * mb.imag)
                             + productsreal["VxdotSl"][i]
