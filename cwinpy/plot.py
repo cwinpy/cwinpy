@@ -542,6 +542,22 @@ class Plot:
             if isinstance(value, Result)
         }
 
+        # check for samples outside the default bounds
+        self._outside_bounds = {
+            param: any(
+                [
+                    np.min(self._samples[det][param])
+                    < DEFAULT_BOUNDS.get(param, {}).get("low", -np.inf)
+                    or np.max(self._samples[det][param])
+                    > DEFAULT_BOUNDS.get(param, {}).get("high", np.inf)
+                    for det in self._samples
+                ]
+            )
+            if len(self._samples) > 0
+            else False
+            for param in self.parameters
+        }
+
         # get Grid posteriors
         self._grids = {
             label: [value, value.ln_evidence]  # store grid and log evidence
@@ -685,7 +701,12 @@ class Plot:
 
             # set figure bounds if outside defaults
             if self.parameters[0] in DEFAULT_BOUNDS:
-                _set_axes_limits(ax, self.parameters[0], axis="x")
+                _set_axes_limits(
+                    ax,
+                    self.parameters[0],
+                    axis="x",
+                    no_default=self._outside_bounds[self.parameters[0]],
+                )
 
             # add injection values
             if self.injection_parameters is not None:
@@ -715,7 +736,12 @@ class Plot:
                 # set figure bounds if outside defaults
                 for param, axes, axis in zip(params, [[a1, a2], [a2, a3]], order):
                     for ax in axes:
-                        _set_axes_limits(ax, param, axis=axis)
+                        _set_axes_limits(
+                            ax,
+                            param,
+                            axis=axis,
+                            no_default=self._outside_bounds[param],
+                        )
 
         self.fig = fig
         return self.fig
@@ -749,11 +775,13 @@ class Plot:
                 kde_kwargs["xlow"] = (
                     DEFAULT_BOUNDS[param]["low"]
                     if "low" in DEFAULT_BOUNDS[param]
+                    and not self._outside_bounds[param]
                     else None
                 )
                 kde_kwargs["xhigh"] = (
                     DEFAULT_BOUNDS[param]["high"]
                     if "high" in DEFAULT_BOUNDS[param]
+                    and not self._outside_bounds[param]
                     else None
                 )
                 kde_kwargs["method"] = (
@@ -1150,6 +1178,8 @@ class Plot:
         if "plot_percentile" not in kwargs:
             plotkwargs["plot_percentile"] = False
 
+        outside_defaults = [False for _ in range(self._num_parameters)]
+
         # get values for each parameter to set figure axes extents
         extents = plotkwargs.pop("range", plotkwargs.pop("extent", {}))
         if isinstance(extents, (list, tuple)):
@@ -1160,7 +1190,7 @@ class Plot:
         elif isinstance(extents, dict):
             ranges = []
 
-            for param in self.parameters:
+            for i, param in enumerate(self.parameters):
                 if param not in extents:
                     # use extent of the data
                     ranges.append(
@@ -1175,6 +1205,12 @@ class Plot:
                     )
                 else:
                     ranges.append(extents[param])
+
+                if param in DEFAULT_BOUNDS and (
+                    ranges[-1][0] < DEFAULT_BOUNDS[param].get("low", -np.inf)
+                    or ranges[-1][1] > DEFAULT_BOUNDS[param].get("high", np.inf)
+                ):
+                    outside_defaults[i] = True
 
             extents = ranges
 
@@ -1214,6 +1250,7 @@ class Plot:
                         self.parameters[i],
                         axis="x",
                         lims=extents[i],
+                        no_default=self._outside_bounds[self.parameters[i]],
                     )
 
                     if i != j:
@@ -1223,6 +1260,7 @@ class Plot:
                             self.parameters[i],
                             axis="y",
                             lims=extents[i],
+                            no_default=self._outside_bounds[self.parameters[i]],
                         )
 
                 # set y-axis limits for diagonal plots
@@ -1426,7 +1464,7 @@ class Plot:
         return self.credible_interval(parameter, interval=[bound])
 
 
-def _set_axes_limits(ax, parameter, axis="x", lims=None):
+def _set_axes_limits(ax, parameter, axis="x", lims=None, no_default: bool = False):
     """
     Define the limits of an axis range using the current limits or the default
     bounds if current limits are outside those bounds.
@@ -1435,7 +1473,7 @@ def _set_axes_limits(ax, parameter, axis="x", lims=None):
     if lims is None:
         lims = list(ax.get_xlim()) if axis == "x" else list(ax.get_ylim())
 
-    if parameter in DEFAULT_BOUNDS:
+    if parameter in DEFAULT_BOUNDS and not no_default:
         if "low" in DEFAULT_BOUNDS[parameter]:
             low = DEFAULT_BOUNDS[parameter]["low"]
             if lims[0] < low:
