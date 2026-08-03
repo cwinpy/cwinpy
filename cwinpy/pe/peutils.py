@@ -1283,7 +1283,7 @@ class UpperLimitTable(QTable):
             if col not in formats:
                 formats[col] = set_formats(
                     name=col,
-                    type=format.strip("ascii."),
+                    type=format.removeprefix("ascii."),
                     dp=dp,
                     sf=sf,
                     scinot=scinot,
@@ -1296,7 +1296,7 @@ class UpperLimitTable(QTable):
             ct.write(sp, format=format, formats=formats, **kwargs)
             stringtab = sp.getvalue()
 
-        if format.strip("ascii.") == "html":
+        if format.removeprefix("ascii.") == "html":
             # convert &lt; and &gt; back to < and >
             stringtab = stringtab.replace("&lt;", "<").replace("&gt;", ">")
 
