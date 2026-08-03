@@ -74,13 +74,15 @@ def results_odds(results, oddstype="svn", scale="log10", **kwargs):
         result).
     """
 
+    INVL10EXP = 1.0 / np.log10(np.e)
+
     if not isinstance(results, (str, Path, Result, dict)):
         raise TypeError("result must be a Result object or list of Result objects")
 
     if isinstance(results, Result):
         log10odds = results.log_10_evidence - results.log_10_noise_evidence
 
-        return log10odds if scale == "log10" else log10odds / np.log10(np.e)
+        return log10odds if scale == "log10" else log10odds * INVL10EXP
     else:
         if not isinstance(results, dict):
             respath = Path(results)
@@ -89,7 +91,7 @@ def results_odds(results, oddstype="svn", scale="log10", **kwargs):
                 result = read_in_result_wrapper(results)
                 log10odds = result.log_10_evidence - result.log_10_noise_evidence
 
-                return log10odds if scale == "log10" else log10odds / np.log10(np.e)
+                return log10odds if scale == "log10" else log10odds * INVL10EXP
             elif respath.is_dir():
                 resfiles = find_results_files(
                     respath, fnamestr=kwargs.get("fnamestr", "cwinpy_pe")
@@ -142,6 +144,7 @@ def results_odds(results, oddstype="svn", scale="log10", **kwargs):
                 log10odds = coherentZ - result.log_10_noise_evidence
             else:
                 # get the denominator of the coherent vs incoherent odds
+                LN10 = np.log(10.0)
                 denom = 0.0
                 for rkey in resultd:
                     if rkey != key:
@@ -149,18 +152,21 @@ def results_odds(results, oddstype="svn", scale="log10", **kwargs):
                             find_results_files(resultd[rkey], psr=pname, det=rkey)
                         )
 
-                        denom += np.logaddexp(
-                            result.log_10_evidence,
-                            result.log_10_noise_evidence,
+                        denom += (
+                            np.logaddexp(
+                                result.log_10_evidence * LN10,
+                                result.log_10_noise_evidence * LN10,
+                            )
+                            / LN10
                         )
 
                 log10odds = coherentZ - denom
 
             if pname == "dummyname":
-                return log10odds if scale == "log10" else log10odds / np.log10(np.e)
+                return log10odds if scale == "log10" else log10odds * INVL10EXP
             else:
                 logodds[pname] = (
-                    log10odds if scale == "log10" else log10odds / np.log10(np.e)
+                    log10odds if scale == "log10" else log10odds * INVL10EXP
                 )
 
     return logodds
