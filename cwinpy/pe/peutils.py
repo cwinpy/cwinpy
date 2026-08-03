@@ -51,7 +51,7 @@ def results_odds(results, oddstype="svn", scale="log10", **kwargs):
         pulsar and contains results files with the format
         ``{fnamestr}_{det}_{psrname}_result.[hdf5,json]``, where the default
         ``fnamestr`` is ``cwinpy_pe``, ``det`` is the two-character detector
-        name, or concantenation of multiple detector names, and ``psrname`` is
+        name, or concatenation of multiple detector names, and ``psrname`` is
         the same as the directory name. In this case a dictionary of odds
         values, keyed to the pulsar name, will be calculated and returned.
     oddstype: str
@@ -1289,7 +1289,7 @@ class UpperLimitTable(QTable):
             if col not in formats:
                 formats[col] = set_formats(
                     name=col,
-                    type=format.strip("ascii."),
+                    type=format.removeprefix("ascii."),
                     dp=dp,
                     sf=sf,
                     scinot=scinot,
@@ -1302,7 +1302,7 @@ class UpperLimitTable(QTable):
             ct.write(sp, format=format, formats=formats, **kwargs)
             stringtab = sp.getvalue()
 
-        if format.strip("ascii.") == "html":
+        if format.removeprefix("ascii.") == "html":
             # convert &lt; and &gt; back to < and >
             stringtab = stringtab.replace("&lt;", "<").replace("&gt;", ">")
 

@@ -2706,12 +2706,10 @@ def remote_frame_cache(
                 frametypes[ftype] = [name]
 
         if verbose and len(frametypes) > 1:
-            print(
-                "Determined {} frametypes to read".format(len(frametypes)), flush=True
-            )
+            print(f"Determined {len(frametypes)} frametypes to read", flush=True)
         elif verbose:
             print(
-                "Determined best frametype as {}".format(list(frametypes.keys())[0]),
+                f"Determined best frametype as {list(frametypes.keys())[0]}",
                 flush=True,
             )
     else:
@@ -2727,7 +2725,7 @@ def remote_frame_cache(
     cache = {}
     for frametype, clist in frametypes.items():
         if verbose:
-            verbose = "Reading {} frames".format(frametype)
+            print(f"Reading {frametype} frames", flush=True)
 
         # parse as a ChannelList
         channellist = ChannelList.from_names(*clist)

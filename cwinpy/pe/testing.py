@@ -420,7 +420,7 @@ class PEPPPlotsDAG:
             self.config["pe"]["fake-asd-2f"] = str(self.detector)
         if "c21" in self.prior and "c22" in self.prior:
             self.config["pe"]["fake-asd-1f"] = str(self.detector)
-        if "c21" in self.prior and "c22 not in self.prior":
+        if "c21" in self.prior and "c22" not in self.prior:
             self.config["pe"]["fake-asd-1f"] = str(self.detector)
 
         # set the prior file

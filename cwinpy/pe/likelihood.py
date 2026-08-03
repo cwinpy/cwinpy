@@ -583,7 +583,7 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
 
         loglikelihood = 0.0  # the log likelihood value
 
-        if not BILBY_OLD_LIKELIHOOD_BEHAVIOUR and dict is None:
+        if not BILBY_OLD_LIKELIHOOD_BEHAVIOUR and parameters is None:
             raise ValueError(
                 "Parameters must be supplied to the log_likelihood function"
             )
