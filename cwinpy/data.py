@@ -1208,7 +1208,7 @@ class HeterodynedData(TimeSeriesBase):
         end0 = self.times[-1]
 
         startother = other.times[0]
-        endother = other.times[0]
+        endother = other.times[-1]
 
         if start0 <= startother <= end0 or start0 <= endother <= end0:
             raise ValueError("Cannot merge overlapping data")
