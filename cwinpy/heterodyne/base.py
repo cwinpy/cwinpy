@@ -2740,7 +2740,7 @@ def remote_frame_cache(
             exc.args = ("Cannot parse list of IFOs from channel names",)
             raise
 
-        if observatory not in cache:
+        if ifo not in cache:
             cache[ifo] = []
 
         # find frames
