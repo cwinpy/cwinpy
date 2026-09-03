@@ -325,7 +325,11 @@ def pulsar_summary_plots(
 
                 # convert LaTeX inline math strings delimited by $s to MathJAX delimited by \(...\)
                 credinttable = [
-                    [re.sub(r"\$(.+?)\$", r"\(\1\)", LATEX_LABELS[p])]
+                    [
+                        re.sub(r"\$(.+?)\$", r"\(\1\)", LATEX_LABELS[p])
+                        if p in LATEX_LABELS
+                        else p
+                    ]
                     for p in plot.parameters
                 ]
                 for i, param in enumerate(plot.parameters):

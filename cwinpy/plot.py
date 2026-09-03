@@ -39,6 +39,8 @@ LATEX_LABELS = {
     "psivector": r"$\psi^{\rm{v}}$ (rad)",
     "psiscalar": r"$\psi^{\rm{s}}$ (rad)",
     "glph_1": r"$\phi^{\rm gl}_1$",
+    "glph_2": r"$\phi^{\rm gl}_2$",
+    "glph_3": r"$\phi^{\rm gl}_3$",
     "transienttau": r"$\tau_{\rm{trans}}$",
     "transientstarttime": r"$T_0^{\rm{trans}}$",
     "f0": r"$f$ (Hz)",
