@@ -918,7 +918,7 @@ class UpperLimitTable(QTable):
         ----------
         resdir: str
             The path to a directory containing results. This will be
-            recursively globbed to find valid .hdf5/json results files. It is
+            recursively globbed to find valid .hdf5/.json results files. It is
             assumed that the results files contain the pulsars J-name, which
             will be used in the table.
         pulsars: list
