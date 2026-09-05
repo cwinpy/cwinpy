@@ -1007,6 +1007,7 @@ class UpperLimitTable(QTable):
 
         if isinstance(resdir, Table):
             super().__init__(resdir, **kwargs)
+            self.add_index("PSRJ")
             return
 
         resfiles = find_results_files(resdir)
@@ -1257,7 +1258,8 @@ class UpperLimitTable(QTable):
         formats: dict
             A dictionary of format strings for each column. A default
             formatting style is set by the additional parameters below.
-            Any column listed here will override those defaults.
+            Any column listed here will override those defaults. This will be
+            ignored if outputting to ``ascii.mrt`` format.
         dp: int
             The number of decimal places to show for column values (except
             ``SDRAT``). The default is 2.
@@ -1281,25 +1283,28 @@ class UpperLimitTable(QTable):
 
         # set default output formatting
         formats = kwargs.pop("formats", {})
-        sf = kwargs.pop("sigfig", 3)
-        dp = kwargs.pop("dp", 2)
-        scinot = kwargs.pop("scinot", True)
+        if not format.endswith("mrt"):
+            sf = kwargs.pop("sigfig", 3)
+            dp = kwargs.pop("dp", 2)
+            scinot = kwargs.pop("scinot", True)
 
-        for col in self.columns:
-            if col not in formats:
-                formats[col] = set_formats(
-                    name=col,
-                    type=format.removeprefix("ascii."),
-                    dp=dp,
-                    sf=sf,
-                    scinot=scinot,
-                )
+            for col in self.columns:
+                if col not in formats:
+                    formats[col] = set_formats(
+                        name=col,
+                        type=format.removeprefix("ascii."),
+                        dp=dp,
+                        sf=sf,
+                        scinot=scinot,
+                    )
+
+            kwargs["formats"] = formats
 
         # use copy of table (otherwise formatter of table gets changed)
         ct = self.copy()
 
         with StringIO() as sp:
-            ct.write(sp, format=format, formats=formats, **kwargs)
+            ct.write(sp, format=format, **kwargs)
             stringtab = sp.getvalue()
 
         if format.removeprefix("ascii.") == "html":
