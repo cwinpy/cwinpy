@@ -995,6 +995,7 @@ class UpperLimitTable(QTable):
         distances = kwargs.pop("distances", {})
         f0s = kwargs.pop("f0", {})
         f1s = kwargs.pop("fdot", {})
+        units = kwargs.pop("units", {})
         incell = kwargs.pop("includeell", False)
         incq22 = kwargs.pop("includeq22", False)
         incsdlim = kwargs.pop("includesdlim", False)
@@ -1029,6 +1030,10 @@ class UpperLimitTable(QTable):
                 print(f"No results for the request pulsars were found in {resdir}")
                 super().__init__(**kwargs)
                 return
+
+        units.setdefault("DIST", u.kpc)
+        units.setdefault("F0ROT", u.Hz)
+        units.setdefault("F1ROT", u.Hz / u.s)
 
         pulsars = sorted(list(resfiles.keys()))
 
@@ -1112,9 +1117,11 @@ class UpperLimitTable(QTable):
         distances = dict(sorted(distances.items()))
 
         # add in pulsar parameters
-        resdict["F0ROT"] = list(f0s.values())
-        resdict["F1ROT"] = list(f1s.values())
-        resdict["DIST"] = list(distances.values())
+        resdict["F0ROT"] = [v.value if hasattr(v, "value") else v for v in f0s.values()]
+        resdict["F1ROT"] = [v.value if hasattr(v, "value") else v for v in f1s.values()]
+        resdict["DIST"] = [
+            v.value if hasattr(v, "value") else v for v in distances.values()
+        ]
 
         # set conversion equations
         if incell or incq22 or incsdlim:
@@ -1151,6 +1158,9 @@ class UpperLimitTable(QTable):
                             else amppar + f"_{det}{ulstr}"
                         ).upper()
 
+                        if colname not in units:
+                            units[colname] = self.AMPPARAMS[amppar.upper()]
+
                         ul = np.quantile(post[amppar], upperlimit)
                         if colname not in resdict:
                             resdict[colname] = [ul]
@@ -1168,6 +1178,9 @@ class UpperLimitTable(QTable):
                         colname = (
                             f"ELL{ulstr}" if len(psrfiles) == 1 else f"ELL_{det}{ulstr}"
                         )
+
+                        if colname not in units:
+                            units[colname] = u.dimensionless_unscaled
 
                         ellul = (
                             elleq(
@@ -1190,6 +1203,9 @@ class UpperLimitTable(QTable):
                             f"Q22{ulstr}" if len(psrfiles) == 1 else f"Q22_{det}{ulstr}"
                         )
 
+                        if colname not in units:
+                            units[colname] = self.AMPPARAMS["q22"]
+
                         q22ul = (
                             q22eq(
                                 h0=resdict[h0colname][-1],
@@ -1211,6 +1227,9 @@ class UpperLimitTable(QTable):
                             if len(psrfiles) == 1
                             else f"SDRAT_{det}{ulstr}"
                         )
+
+                        if colname not in units:
+                            units[colname] = u.dimensionless_unscaled
 
                         h0sd = np.nan
                         if (
@@ -1237,7 +1256,7 @@ class UpperLimitTable(QTable):
                         elif j == 0:
                             resdict["SDLIM"].append(h0sd)
 
-        super().__init__(resdict, **kwargs)
+        super().__init__(resdict, units=units, **kwargs)
 
         # make PSRJ be the table index
         self.add_index("PSRJ")
