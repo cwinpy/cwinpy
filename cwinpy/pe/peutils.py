@@ -1,4 +1,5 @@
 import glob
+import os
 import re
 from copy import deepcopy
 from itertools import permutations
@@ -7,6 +8,7 @@ from pathlib import Path
 import astropy.units as u
 import matplotlib as mpl
 import numpy as np
+from astropy.io import ascii
 from astropy.table import QTable, Table
 from bilby.core.result import Result, read_in_result
 from matplotlib import pyplot as plt
@@ -920,7 +922,10 @@ class UpperLimitTable(QTable):
             The path to a directory containing results. This will be
             recursively globbed to find valid .hdf5/.json results files. It is
             assumed that the results files contain the pulsars J-name, which
-            will be used in the table.
+            will be used in the table. If an :class:`astropy.table.Table`
+            object is provided instead of a directory, that will be used. If a
+            file path to an ascii MRT table is provided, that will be read in
+            and used.
         pulsars: list
             By default all pulsar results found in the ``resdir`` will be used.
             If wanting a subset of those pulsars, then a list of required
@@ -1008,6 +1013,16 @@ class UpperLimitTable(QTable):
 
         if isinstance(resdir, Table):
             super().__init__(resdir, **kwargs)
+            self.add_index("PSRJ")
+            return
+
+        if (
+            isinstance(resdir, (str, os.PathLike))
+            and Path(resdir).is_file()
+            and str(resdir).endswith(".mrt")
+        ):
+            table = ascii.read(resdir, format="mrt")
+            super().__init__(table, **kwargs)
             self.add_index("PSRJ")
             return
 
