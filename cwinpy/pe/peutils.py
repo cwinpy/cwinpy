@@ -1159,7 +1159,7 @@ class UpperLimitTable(QTable):
                         ).upper()
 
                         if colname not in units:
-                            units[colname] = self.AMPPARAMS[amppar.upper()]
+                            units[colname] = self.AMPPARAMS[amppar]
 
                         ul = np.quantile(post[amppar], upperlimit)
                         if colname not in resdict:
