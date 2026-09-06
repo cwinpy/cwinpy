@@ -1,4 +1,5 @@
 import glob
+import os
 import re
 from copy import deepcopy
 from itertools import permutations
@@ -7,6 +8,7 @@ from pathlib import Path
 import astropy.units as u
 import matplotlib as mpl
 import numpy as np
+from astropy.io import ascii
 from astropy.table import QTable, Table
 from bilby.core.result import Result, read_in_result
 from matplotlib import pyplot as plt
@@ -918,9 +920,12 @@ class UpperLimitTable(QTable):
         ----------
         resdir: str
             The path to a directory containing results. This will be
-            recursively globbed to find valid .hdf5/json results files. It is
+            recursively globbed to find valid .hdf5/.json results files. It is
             assumed that the results files contain the pulsars J-name, which
-            will be used in the table.
+            will be used in the table. If an :class:`astropy.table.Table`
+            object is provided instead of a directory, that will be used. If a
+            file path to an ascii MRT table is provided, that will be read in
+            and used.
         pulsars: list
             By default all pulsar results found in the ``resdir`` will be used.
             If wanting a subset of those pulsars, then a list of required
@@ -995,6 +1000,7 @@ class UpperLimitTable(QTable):
         distances = kwargs.pop("distances", {})
         f0s = kwargs.pop("f0", {})
         f1s = kwargs.pop("fdot", {})
+        units = kwargs.pop("units", {})
         incell = kwargs.pop("includeell", False)
         incq22 = kwargs.pop("includeq22", False)
         incsdlim = kwargs.pop("includesdlim", False)
@@ -1007,6 +1013,17 @@ class UpperLimitTable(QTable):
 
         if isinstance(resdir, Table):
             super().__init__(resdir, **kwargs)
+            self.add_index("PSRJ")
+            return
+
+        if (
+            isinstance(resdir, (str, os.PathLike))
+            and Path(resdir).is_file()
+            and str(resdir).endswith(".mrt")
+        ):
+            table = ascii.read(resdir, format="mrt")
+            super().__init__(table, **kwargs)
+            self.add_index("PSRJ")
             return
 
         resfiles = find_results_files(resdir)
@@ -1028,6 +1045,10 @@ class UpperLimitTable(QTable):
                 print(f"No results for the request pulsars were found in {resdir}")
                 super().__init__(**kwargs)
                 return
+
+        units.setdefault("DIST", u.kpc)
+        units.setdefault("F0ROT", u.Hz)
+        units.setdefault("F1ROT", u.Hz / u.s)
 
         pulsars = sorted(list(resfiles.keys()))
 
@@ -1111,9 +1132,11 @@ class UpperLimitTable(QTable):
         distances = dict(sorted(distances.items()))
 
         # add in pulsar parameters
-        resdict["F0ROT"] = list(f0s.values())
-        resdict["F1ROT"] = list(f1s.values())
-        resdict["DIST"] = list(distances.values())
+        resdict["F0ROT"] = [v.value if hasattr(v, "value") else v for v in f0s.values()]
+        resdict["F1ROT"] = [v.value if hasattr(v, "value") else v for v in f1s.values()]
+        resdict["DIST"] = [
+            v.value if hasattr(v, "value") else v for v in distances.values()
+        ]
 
         # set conversion equations
         if incell or incq22 or incsdlim:
@@ -1150,6 +1173,9 @@ class UpperLimitTable(QTable):
                             else amppar + f"_{det}{ulstr}"
                         ).upper()
 
+                        if colname not in units:
+                            units[colname] = self.AMPPARAMS[amppar]
+
                         ul = np.quantile(post[amppar], upperlimit)
                         if colname not in resdict:
                             resdict[colname] = [ul]
@@ -1167,6 +1193,9 @@ class UpperLimitTable(QTable):
                         colname = (
                             f"ELL{ulstr}" if len(psrfiles) == 1 else f"ELL_{det}{ulstr}"
                         )
+
+                        if colname not in units:
+                            units[colname] = u.dimensionless_unscaled
 
                         ellul = (
                             elleq(
@@ -1189,6 +1218,9 @@ class UpperLimitTable(QTable):
                             f"Q22{ulstr}" if len(psrfiles) == 1 else f"Q22_{det}{ulstr}"
                         )
 
+                        if colname not in units:
+                            units[colname] = self.AMPPARAMS["q22"]
+
                         q22ul = (
                             q22eq(
                                 h0=resdict[h0colname][-1],
@@ -1210,6 +1242,9 @@ class UpperLimitTable(QTable):
                             if len(psrfiles) == 1
                             else f"SDRAT_{det}{ulstr}"
                         )
+
+                        if colname not in units:
+                            units[colname] = u.dimensionless_unscaled
 
                         h0sd = np.nan
                         if (
@@ -1236,7 +1271,7 @@ class UpperLimitTable(QTable):
                         elif j == 0:
                             resdict["SDLIM"].append(h0sd)
 
-        super().__init__(resdict, **kwargs)
+        super().__init__(resdict, units=units, **kwargs)
 
         # make PSRJ be the table index
         self.add_index("PSRJ")
@@ -1257,7 +1292,8 @@ class UpperLimitTable(QTable):
         formats: dict
             A dictionary of format strings for each column. A default
             formatting style is set by the additional parameters below.
-            Any column listed here will override those defaults.
+            Any column listed here will override those defaults. This will be
+            ignored if outputting to ``ascii.mrt`` format.
         dp: int
             The number of decimal places to show for column values (except
             ``SDRAT``). The default is 2.
@@ -1281,25 +1317,28 @@ class UpperLimitTable(QTable):
 
         # set default output formatting
         formats = kwargs.pop("formats", {})
-        sf = kwargs.pop("sigfig", 3)
-        dp = kwargs.pop("dp", 2)
-        scinot = kwargs.pop("scinot", True)
+        if not format.endswith("mrt"):
+            sf = kwargs.pop("sigfig", 3)
+            dp = kwargs.pop("dp", 2)
+            scinot = kwargs.pop("scinot", True)
 
-        for col in self.columns:
-            if col not in formats:
-                formats[col] = set_formats(
-                    name=col,
-                    type=format.removeprefix("ascii."),
-                    dp=dp,
-                    sf=sf,
-                    scinot=scinot,
-                )
+            for col in self.columns:
+                if col not in formats:
+                    formats[col] = set_formats(
+                        name=col,
+                        type=format.removeprefix("ascii."),
+                        dp=dp,
+                        sf=sf,
+                        scinot=scinot,
+                    )
+
+            kwargs["formats"] = formats
 
         # use copy of table (otherwise formatter of table gets changed)
         ct = self.copy()
 
         with StringIO() as sp:
-            ct.write(sp, format=format, formats=formats, **kwargs)
+            ct.write(sp, format=format, **kwargs)
             stringtab = sp.getvalue()
 
         if format.removeprefix("ascii.") == "html":
