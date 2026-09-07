@@ -113,9 +113,16 @@ class CWInPyArgParser(configargparse.ArgParser):
         """
         file_contents = None
         config_stream = self._open_config_files(args)
+
         if config_stream:
             config_file_parser = CWInPyConfigFileParser()
-            ini_stream = config_stream.pop()  # get ini file's steam
+
+            # get ini file's steam (works with configargparse > 1.7.6 and earlier)
+            ini_stream = (
+                config_stream[0][0]
+                if isinstance(config_stream[0], tuple)
+                else config_stream.pop()
+            )
             ini_items, numbers, comments, inline_comments = config_file_parser.parse(
                 ini_stream
             )
@@ -234,7 +241,7 @@ class CWInPyConfigFileParser(configargparse.DefaultConfigFileParser):
         """Parses the keys + values from a config file."""
 
         # Pre-process lines to put multi-line dicts on single lines
-        lines = list(stream)  # Turn into a list
+        lines = [str(line) for line in stream]  # Turn into a list
         lines = [line.strip(" ") for line in lines]  # Strip trailing white space
         first_chars = [line[0] for line in lines]  # Pull out the first character
 
