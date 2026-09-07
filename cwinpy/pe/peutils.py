@@ -8,7 +8,9 @@ from pathlib import Path
 import astropy.units as u
 import matplotlib as mpl
 import numpy as np
-from astropy.io import ascii
+
+# from astropy.io import ascii
+from astropy.io.ascii import read as mrt_read
 from astropy.table import QTable, Table
 from bilby.core.result import Result, read_in_result
 from matplotlib import pyplot as plt
@@ -1021,7 +1023,8 @@ class UpperLimitTable(QTable):
             and Path(resdir).is_file()
             and str(resdir).endswith(".mrt")
         ):
-            table = ascii.read(resdir, format="mrt")
+            # table = ascii.read(resdir, format="mrt")
+            table = mrt_read(resdir, format="mrt")
             super().__init__(table, **kwargs)
             self.add_index("PSRJ")
             return
