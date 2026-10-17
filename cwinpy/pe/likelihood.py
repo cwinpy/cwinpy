@@ -178,7 +178,11 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         self, data, priors, likelihood="studentst", roq=False, numba=False, **kwargs
     ):
 
-        super().__init__(dict())  # initialise likelihood class
+        # initialise likelihood class
+        if BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
+            super().__init__(dict())
+        else:
+            super().__init__()
 
         # set the data
         if isinstance(data, HeterodynedData):
