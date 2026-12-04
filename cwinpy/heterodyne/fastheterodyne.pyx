@@ -1,5 +1,3 @@
-# cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
-
 cimport cython
 from libc.math cimport M_PI, cos, sin
 
@@ -41,7 +39,7 @@ def fast_heterodyne(timeseries, phase, out=None):
         inp = timeseries
         het = np.empty(n, dtype=np.complex128) if out is None else out
         output = het
-    if isinstance(timeseries, TimeSeries):
+    elif isinstance(timeseries, TimeSeries):
         het = TimeSeries(np.empty(n, dtype=np.complex128)) if out is None else out
         if out is None:
             het.__array_finalize__(timeseries)
