@@ -4,11 +4,14 @@ from libc.math cimport M_PI, cos, sin
 import numpy as np
 from gwpy.timeseries import TimeSeries
 
+ctypedef float complex complex64_t
+ctypedef double complex complex128_t
+
 ctypedef fused input_t:
     float
     double
-    float complex
-    double complex
+    complex64_t
+    complex128_t
 
 
 def fast_heterodyne(timeseries, phase, out=None):
@@ -62,13 +65,13 @@ def fast_heterodyne(timeseries, phase, out=None):
     if inp_c.dtype == np.float64:
         _do_heterodyne[double](output, inp_c, phase_c)
     elif inp_c.dtype == np.complex128:
-        _do_heterodyne[double complex](output, inp_c, phase_c)
+        _do_heterodyne[complex128_t](output, inp_c, phase_c)
     elif inp_c.dtype == np.float32:
         _do_heterodyne[float](output, inp_c, phase_c)
     elif inp_c.dtype == np.complex64:
-        _do_heterodyne[float complex](output, inp_c, phase_c)
+        _do_heterodyne[complex64_t](output, inp_c, phase_c)
     else:
-        _do_heterodyne[double complex](
+        _do_heterodyne[complex128_t](
             output, np.ascontiguousarray(inp_c, dtype=np.complex128), phase_c
         )
 
@@ -76,7 +79,7 @@ def fast_heterodyne(timeseries, phase, out=None):
 
 
 cdef void _do_heterodyne(
-    double complex[::1] output,
+    complex128_t[::1] output,
     const input_t[::1] inp,
     const double[::1] phase,
 ) noexcept nogil:
