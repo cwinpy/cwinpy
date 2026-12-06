@@ -2112,14 +2112,14 @@ class Heterodyne:
                             (1 / self.resamplerate) * datahet.sample_rate.value
                         )
                         nsteps = int(datahet.size // stridesamp)
-                        datadown = TimeSeries(np.zeros(nsteps, dtype=complex))
+                        means = (
+                            datahet.value[: nsteps * stridesamp]
+                            .reshape(nsteps, stridesamp)
+                            .mean(axis=1)
+                        )
+                        datadown = TimeSeries(means)
                         datadown.__array_finalize__(datahet)
-
                         datadown.sample_rate = self.resamplerate
-                        for step in range(nsteps):
-                            istart = int(stridesamp * step)
-                            idx = slice(istart, istart + stridesamp)
-                            datadown.value[step] = datahet.value[idx].mean()
 
                         # crop filter response from data
                         if counter == 0:
