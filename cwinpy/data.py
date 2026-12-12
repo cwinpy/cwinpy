@@ -1200,11 +1200,6 @@ class HeterodynedData(TimeSeriesBase):
             Sort the merged data in ascending time order.
         """
 
-        # clear caches
-        self._masked_data = None
-        self._clear_var_cache()
-        self._clean_chunk_cache()
-
         # check compatibility
         self.is_compatible(other)
 
@@ -1263,6 +1258,11 @@ class HeterodynedData(TimeSeriesBase):
         if other.heterodyne_arguments is not None:
             # combine Heterodyne arguments if given
             self.heterodyne_arguments = other.heterodyne_arguments
+
+        # clear caches
+        self._masked_data = None
+        self._clear_var_cache()
+        self._clear_chunk_cache()
 
     def is_compatible(self, other):
         """
@@ -1571,7 +1571,7 @@ class HeterodynedData(TimeSeriesBase):
             if self.outlier_mask is None:
                 return self._vars
 
-            if getattr(self, "_masked_vars", None is None):
+            if getattr(self, "_masked_vars", None) is None:
                 # cache the masked variances
                 self._masked_vars = self._vars[self.outlier_mask]
 

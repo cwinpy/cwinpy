@@ -448,6 +448,7 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                     np.asarray(data.change_point_indices, dtype=np.intp),
                     np.asarray(data.chunk_lengths, dtype=np.intp),
                     data.stds,
+                    data.freq_factor,
                 )
             )
 
@@ -610,6 +611,8 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         for data, model, prods, par in zip(
             self._cached_data, self.models, self.products, self.basepars
         ):
+            # unpacked cached data products
+            d_arr, n_chunks, cps, chls, stds_arr, freq_factor = data
 
             # update parameters in the base par
             # - set non-alias (real) parameters first, then alias parameters
@@ -652,11 +655,8 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                 updateSSB=self.update_ssb,
                 updateBSB=self.include_binary,
                 updateglphase=self.include_glitch,
-                freqfactor=data.freq_factor,
+                freqfactor=freq_factor,
             )
-
-            # unpacked cached data products
-            d_arr, n_chunks, cps, chls, stds_arr = data
 
             # calculate the likelihood
             if self.numba and not self.roq:
@@ -1000,7 +1000,7 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
 
         # loop over the data and models
         for data, prods in zip(self._cached_data, self.products):
-            _, n_chunks, cps, chls, stds_arr = data
+            _, n_chunks, cps, chls, stds_arr, _ = data
 
             # calculate the likelihood
             for i, cpidx, cplen in zip(range(n_chunks), cps, chls):
