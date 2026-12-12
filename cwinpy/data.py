@@ -1200,6 +1200,11 @@ class HeterodynedData(TimeSeriesBase):
             Sort the merged data in ascending time order.
         """
 
+        # clear caches
+        self._masked_data = None
+        self._clear_var_cache()
+        self._clean_chunk_cache()
+
         # check compatibility
         self.is_compatible(other)
 
@@ -1363,9 +1368,18 @@ class HeterodynedData(TimeSeriesBase):
         """
 
         if self.outlier_mask is not None:
-            return self.value[self.outlier_mask]
-        else:
-            return self.value
+            if getattr(self, "_masked_data", None) is None:
+                # cache masked data
+                self._masked_data = self.value[self.outlier_mask]
+
+            return self._masked_data
+
+        return self.value
+
+    def __setitem__(self, key, value):
+        # clear masked data cache if values change
+        self._masked_data = None
+        super().__setitem__(key, value)
 
     @property
     def times(self):
@@ -1537,6 +1551,13 @@ class HeterodynedData(TimeSeriesBase):
 
         return self.data - self.running_median.value
 
+    def _clear_var_cache(self, mask_only: bool = False):
+        if not mask_only:
+            self._stds = None
+
+        self._masked_vars = None
+        self._masked_stds = None
+
     @property
     def vars(self):
         """
@@ -1544,10 +1565,17 @@ class HeterodynedData(TimeSeriesBase):
         """
 
         try:
+            if self._vars is None:
+                return None
+
             if self.outlier_mask is None:
                 return self._vars
-            else:
-                return self._vars[self.outlier_mask]
+
+            if getattr(self, "_masked_vars", None is None):
+                # cache the masked variances
+                self._masked_vars = self._vars[self.outlier_mask]
+
+            return self._masked_vars
         except (AttributeError, TypeError):
             return None
 
@@ -1580,6 +1608,8 @@ class HeterodynedData(TimeSeriesBase):
         else:
             self._vars = None
 
+        self._clear_var_cache()
+
     @property
     def stds(self):
         """
@@ -1589,8 +1619,18 @@ class HeterodynedData(TimeSeriesBase):
         try:
             if self._vars is None:
                 return None
-            else:
-                return np.sqrt(self.vars)
+
+            if getattr(self, "_stds", None) is None:
+                # cache the standard deviations
+                self._stds = np.sqrt(self._vars)
+
+            if self.outlier_mask is None:
+                return self._stds
+
+            if getattr(self, "_masked_stds", None) is None:
+                self._masked_stds = self._stds[self.outlier_mask]
+
+            return self._masked_stds
         except AttributeError:
             return None
 
@@ -1733,6 +1773,9 @@ class HeterodynedData(TimeSeriesBase):
         # add injection to data
         if inject:
             self += inj_data
+
+            # clear masked cache
+            self._masked_data = None
 
             # (re)compute the running median
             _ = self.compute_running_median(N=self.window)
@@ -2232,6 +2275,9 @@ class HeterodynedData(TimeSeriesBase):
 
         self += noise
 
+        # clear masked data cache
+        self._masked_data = None
+
         # (re)compute the running median
         _ = self.compute_running_median(N=self.window)
 
@@ -2284,6 +2330,7 @@ class HeterodynedData(TimeSeriesBase):
 
         # chop up the data (except if minlength is greater than the data length)
         self._change_point_indices_and_ratios = []
+        self._clear_chunk_cache()
 
         if kwargs.get("threshold", None) is not None:
             self.bbthreshold = kwargs.get("threshold")
@@ -2329,6 +2376,7 @@ class HeterodynedData(TimeSeriesBase):
                     cppos += clength
 
                 self._change_point_indices_and_ratios += insertcps
+                self._clear_chunk_cache()
                 self._change_point_indices_and_ratios = sorted(
                     self._change_point_indices_and_ratios
                 )
@@ -2412,16 +2460,27 @@ class HeterodynedData(TimeSeriesBase):
 
         self._bbmaxlength = maxlength
 
+    def _clear_chunk_cache(self):
+        self._change_point_indices = None
+        self._chunk_lengths = None
+
     @property
     def change_point_indices(self):
         """
         Return a list of indices of statistical change points in the data.
         """
 
-        if len(self._change_point_indices_and_ratios) == 0:
-            return [0]
-        else:
-            return [0] + [cps[0] for cps in self._change_point_indices_and_ratios]
+        if getattr(self, "_change_point_indices", None) is None:
+            # cache change points
+            if len(self._change_point_indices_and_ratios) == 0:
+                self._change_point_indices = np.array([0], dtype=int)
+            else:
+                self._change_point_indices = np.array(
+                    [0] + [cps[0] for cps in self._change_point_indices_and_ratios],
+                    dtype=int,
+                )
+
+        return self._change_point_indices
 
     @property
     def change_point_ratios(self):
@@ -2442,10 +2501,15 @@ class HeterodynedData(TimeSeriesBase):
         split.
         """
 
-        if len(self._change_point_indices_and_ratios) == 0:
-            return [len(self)]
-        else:
-            return np.diff(np.concatenate((self.change_point_indices, [len(self)])))
+        if getattr(self, "_chunk_lengths", None) is None:
+            if len(self._change_point_indices_and_ratios) == 0:
+                self._chunk_lengths = np.array([len(self)], dtype=int)
+            else:
+                self._chunk_lengths = np.diff(
+                    np.append(self.change_point_indices, len(self))
+                )
+
+        return self._chunk_lengths
 
     @property
     def num_chunks(self):
@@ -2453,10 +2517,7 @@ class HeterodynedData(TimeSeriesBase):
         The number of chunks into which the data has been split.
         """
 
-        if len(self.change_point_indices) == 0:
-            return 1
-        else:
-            return len(self.change_point_indices)
+        return 1 + len(self._change_point_indices_and_ratios)
 
     def _chop_data(self, data, startidx=0):
         # find change point (don't split if data is zero)
@@ -2604,7 +2665,7 @@ class HeterodynedData(TimeSeriesBase):
         modzscore = []
 
         # reset mask to show all points
-        self._outlier_mask = None
+        self.outlier_mask = None
 
         for points in [self.data.real, self.data.imag]:
             median = np.median(points)
@@ -2685,6 +2746,10 @@ class HeterodynedData(TimeSeriesBase):
     @outlier_mask.setter
     def outlier_mask(self, mask):
         self._outlier_mask = None  # reset mask
+        self._masked_len = None
+        self._masked_data = None
+        self._clear_var_cache(mask_only=True)
+        self._clear_chunk_cache()
 
         if mask is None:
             return
@@ -2705,6 +2770,9 @@ class HeterodynedData(TimeSeriesBase):
             self._outlier_mask = None
         else:
             self._outlier_mask = zidx
+
+            # store length of masked data
+            self._masked_len = int(np.count_nonzero(zidx))
 
     @property
     def outlier_thresh(self):
@@ -3964,7 +4032,10 @@ class HeterodynedData(TimeSeriesBase):
         return out
 
     def __len__(self):
-        return len(self.data)
+        if self.outlier_mask is not None:
+            return self._masked_len
+
+        return self.shape[0]
 
 
 class PSDwrapper(object):
