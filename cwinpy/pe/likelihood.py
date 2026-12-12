@@ -437,9 +437,20 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         """
 
         self.products = []  # list of products for each data set
+        self._cached_data = []  # cached data products for likelihoods
 
         # loop over HeterodynedData and model functions
         for data, model in zip(self.data, self.models):
+            self._cached_data.append(
+                (
+                    data.data,
+                    data.num_chunks,
+                    np.asarray(data.change_point_indices, dtype=np.intp),
+                    np.asarray(data.chunk_lengths, dtype=np.intp),
+                    data.stds,
+                )
+            )
+
             if not self.numba or self.roq:
                 self.products.append(dict())
             else:
@@ -597,7 +608,7 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         didx = 0
         # loop over the data and models
         for data, model, prods, par in zip(
-            self.data, self.models, self.products, self.basepars
+            self._cached_data, self.models, self.products, self.basepars
         ):
 
             # update parameters in the base par
@@ -644,37 +655,40 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                 freqfactor=data.freq_factor,
             )
 
+            # unpacked cached data products
+            d_arr, n_chunks, cps, chls, stds_arr = data
+
             # calculate the likelihood
             if self.numba and not self.roq:
                 loglikelihood += self._log_likelihood_numba(
-                    data.data,
-                    data.num_chunks,
-                    np.asarray(data.change_point_indices),
-                    np.asarray(data.chunk_lengths),
+                    d_arr,
+                    n_chunks,
+                    cps,
+                    chls,
                     m,
                     self.likelihood,
                     prods[0],
                     prods[1],
-                    data.stds,
+                    stds_arr,
                     self.nonGR,
                     self.include_phase,
                 )
             else:
                 # loop over stationary data chunks
                 for i, cpidx, cplen in zip(
-                    range(data.num_chunks),
-                    data.change_point_indices,
-                    data.chunk_lengths,
+                    range(n_chunks),
+                    cps,
+                    chls,
                 ):
                     # likelihood without pre-summed products
                     if self.likelihood == "gaussian":
-                        stds = data.stds[cpidx : cpidx + cplen]
+                        stds = stds_arr[cpidx : cpidx + cplen]
                     else:
                         stds = 1.0 if not self.roq else np.array([1.0])
 
                     if self.include_phase and not self.roq:
                         # data and model for chunk
-                        dd = data.data[cpidx : cpidx + cplen] / stds
+                        dd = d_arr[cpidx : cpidx + cplen] / stds
                         mm = m[cpidx : cpidx + cplen] / stds
 
                         summodel = np.vdot(mm, mm).real
@@ -985,11 +999,11 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         self._noise_log_likelihood = 0.0  # the log likelihood value
 
         # loop over the data and models
-        for data, prods in zip(self.data, self.products):
+        for data, prods in zip(self._cached_data, self.products):
+            _, n_chunks, cps, chls, stds_arr = data
+
             # calculate the likelihood
-            for i, cpidx, cplen in zip(
-                range(data.num_chunks), data.change_point_indices, data.chunk_lengths
-            ):
+            for i, cpidx, cplen in zip(range(n_chunks), cps, chls):
                 # loop over stationary data chunks
                 if self.numba and not self.roq:
                     ddotd = prods[0]["ddotd"][i]
@@ -999,7 +1013,7 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                     self._noise_log_likelihood -= 0.5 * ddotd
                     # normalisation
                     self._noise_log_likelihood -= cplen * np.log(
-                        lal.TWOPI * data.vars[cpidx]
+                        lal.TWOPI * (stds_arr[cpidx] ** 2)
                     )
                 else:
                     self._noise_log_likelihood += (
