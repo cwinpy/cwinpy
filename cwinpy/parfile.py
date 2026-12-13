@@ -572,7 +572,7 @@ class PulsarParameters:
             lalpulsar.PulsarRemoveParam(self._pulsarparameters, key)
 
         if isinstance(value, (float, int)):
-            if value in INTPARAMS:
+            if key.upper() in INTPARAMS:
                 lalpulsar.PulsarAddUINT4Param(self._pulsarparameters, key, int(value))
             else:
                 lalpulsar.PulsarAddREAL8Param(self._pulsarparameters, key, float(value))
@@ -1153,3 +1153,10 @@ class PulsarParameters:
         memo[id(self)] = newpar
         lalpulsar.PulsarCopyParams(self.PulsarParameters(), newpar.PulsarParameters())
         return newpar
+
+    def __contains__(self, key) -> bool:
+        if self._pulsarparameters is None:
+            return False
+
+        ukey = get_real_param_from_alias(key.upper())
+        return bool(lalpulsar.PulsarCheckParam(self._pulsarparameters, ukey))
