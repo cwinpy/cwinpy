@@ -44,6 +44,14 @@ ext_modules = [
         extra_compile_args=extra_compile_args,
         cython_directives=cython_directives,
     ),
+    Extension(
+        "cwinpy._cutils",
+        sources=["cwinpy/_cutils.pyx"],
+        include_dirs=["cwinpy"],
+        libraries=["m"],
+        extra_compile_args=extra_compile_args,
+        cython_directives=cython_directives,
+    ),
 ]
 
 setup(ext_modules=ext_modules)

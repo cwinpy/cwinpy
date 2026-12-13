@@ -17,7 +17,6 @@ from gwpy.plot.colors import GW_OBSERVATORY_COLORS
 from gwpy.segments import SegmentList
 from gwpy.timeseries import TimeSeries, TimeSeriesBase
 from gwpy.types import Series
-from numba import jit
 from scipy.ndimage import median_filter
 from scipy.stats import hmean
 
@@ -34,7 +33,7 @@ else:
 import cwinpy
 
 from .parfile import PulsarParameters
-from .utils import allzero, gcd_array, get_psr_name, is_par_file, logfactorial
+from .utils import allzero, find_change_point, gcd_array, get_psr_name, is_par_file
 
 if GWPY_4:
 
@@ -2521,7 +2520,7 @@ class HeterodynedData(TimeSeriesBase):
 
     def _chop_data(self, data, startidx=0):
         # find change point (don't split if data is zero)
-        if allzero(self.subtract_running_median()):
+        if allzero(data):
             lratio, cpidx, ntrials = (-np.inf, 0, 1)
         else:
             lratio, cpidx, ntrials = self._find_change_point(data, self.bbminlength)
@@ -2549,92 +2548,7 @@ class HeterodynedData(TimeSeriesBase):
             self._chop_data(chunk1, startidx=startidx)
             self._chop_data(chunk2, startidx=(cpidx + startidx))
 
-    @staticmethod
-    @jit(nopython=True)
-    def _find_change_point(subdata, minlength):
-        """
-        Find the change point in the data, i.e., the "most likely" point at
-        which the data could be split to be described by two independent
-        zero mean Gaussian distributions. This also finds the evidence ratio
-        for the data being described by any two independent zero mean Gaussian
-        distributions compared to being described by only a single zero mean
-        Gaussian.
-
-        Parameters
-        ----------
-        subdata: array_like
-            A complex array containing a chunk of data.
-        minlength: int
-            The minimum length of a chunk.
-
-        Returns
-        -------
-        tuple:
-            A tuple containing the maximum log Bayes factor, the index of the
-            change point (i.e. the "best" point at which to split the data into
-            two independent Gaussian distributions), and the number of
-            denominator sub-hypotheses.
-        """
-
-        if len(subdata) < 2 * minlength:
-            return (-np.inf, 0, 1)
-
-        dlen = len(subdata)
-        datasum = (np.abs(subdata) ** 2).sum()
-
-        # calculate the evidence that the data is drawn from a zero mean
-        # Gaussian with a single unknown standard deviation
-        logsingle = (
-            -lal.LN2 - dlen * lal.LNPI + logfactorial(dlen - 1) - dlen * np.log(datasum)
-        )
-
-        lsum = dlen - 2 * minlength + 1
-        logtot = -np.inf
-
-        logdouble = np.zeros(lsum)
-
-        sumforwards = (np.abs(subdata[:minlength]) ** 2).sum()
-        sumbackwards = (np.abs(subdata[minlength:]) ** 2).sum()
-
-        # go through each possible splitting of the data in two
-        for i in range(lsum):
-            if allzero(subdata[: minlength + i]) or allzero(subdata[minlength + i :]):
-                # do this to avoid warnings about np.log(0.0)
-                logdouble[i] = -np.inf
-            else:
-                dlenf = minlength + i
-                dlenb = dlen - (minlength + i)
-
-                logf = (
-                    -lal.LN2
-                    - dlenf * lal.LNPI
-                    + logfactorial(dlenf - 1)
-                    - dlenf * np.log(sumforwards)
-                )
-                logb = (
-                    -lal.LN2
-                    - dlenb * lal.LNPI
-                    + logfactorial(dlenb - 1)
-                    - dlenb * np.log(sumbackwards)
-                )
-
-                # evidence for that split
-                logdouble[i] = logf + logb
-
-            adval = np.abs(subdata[minlength + i]) ** 2
-            sumforwards += adval
-            sumbackwards -= adval
-
-            # evidence for *any* split
-            logtot = np.logaddexp(logtot, logdouble[i])
-
-        # change point (maximum of the split evidences)
-        cp = logdouble.argmax() + minlength
-
-        # ratio of any change point compared to no splits
-        logratio = logtot - logsingle
-
-        return (logratio, cp, lsum)
+    _find_change_point = staticmethod(find_change_point)
 
     def find_outliers(self, thresh=3.5):
         """
