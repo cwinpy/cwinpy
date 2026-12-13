@@ -353,12 +353,6 @@ continuous gravitational-wave signal from a known pulsar."""
         ),
     )
     samplerparser.add(
-        "--disable-numba",
-        action="store_true",
-        default=False,
-        help=("Set this flag to use disable to likelihood calculation using numba."),
-    )
-    samplerparser.add(
         "--usetempo2",
         action="store_true",
         default=False,
@@ -1090,7 +1084,6 @@ class PERunner:
             except (ValueError, SyntaxError):
                 raise ValueError("Unable to parse grid keyword arguments")
         self.likelihoodtype = kwargs.get("likelihood", "studentst")
-        self.numba = not kwargs.get("disable_numba", False)
         self.usetempo2 = kwargs.get("usetempo2", False)
         self.roq = kwargs.get("roq", False)
         self.roq_kwargs = kwargs.get("roq_kwargs", {})
@@ -1217,7 +1210,6 @@ class PERunner:
             data=self.hetdata,
             priors=self.prior,
             likelihood=self.likelihoodtype,
-            numba=self.numba,
             roq=self.roq,
             **likelihoodkwargs,
         )
@@ -1443,9 +1435,6 @@ def pe(**kwargs):
     likelihood: str
         The likelihood function to use. At the moment this can be either
         'studentst' or 'gaussian', with 'studentst' being the default.
-    disable_numba: bool
-        Set whether to use disable running the likelihood with numba. Defaults
-        to False.
     usetempo2: bool
         Set whether to use Tempo2 when calculating the source phase model.
         Defaults to False.
@@ -1987,9 +1976,6 @@ class PEDAGRunner:
         # get the periodic restart time
         periodicrestarttime = config.get("pe", "periodic-restart-time", fallback=None)
 
-        # get whether to use numba (default to True in DAG)
-        disablenumba = config.getboolean("pe", "disable-numba", fallback=False)
-
         # get whether to use a reduced order quadrature for likelihood calculation
         roq = config.getboolean("pe", "roq", fallback=False)
         roqkwargs = self.eval(config.get("pe", "roq_kwargs", fallback="{}"))
@@ -2052,7 +2038,6 @@ class PEDAGRunner:
 
             configdict["prior"] = self.priorfiles[pname]
             configdict["sampler"] = sampler
-            configdict["disable_numba"] = disablenumba
 
             # add checkpoint exit code if none is given
             if "exit_code" not in samplerkwargs:

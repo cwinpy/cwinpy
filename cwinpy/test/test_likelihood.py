@@ -139,9 +139,9 @@ PHI0     2.4
                     like.log_likelihood(parameters), like.noise_log_likelihood()
                 )
 
-    def test_numba_likelihood(self):
+    def test_fast_likelihood(self):
         """
-        Test likelihood using numba against the standard likelihood.
+        Test likelihood using fast against the standard likelihood.
         """
 
         het = HeterodynedData(
@@ -159,8 +159,11 @@ PHI0     2.4
             )
 
             like2 = TargetedPulsarLikelihood(
-                het, PriorDict(priors), likelihood=likelihood, numba=True
+                het,
+                PriorDict(priors),
+                likelihood=likelihood,
             )
+            like2._all_fast_gr = False
 
             if BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
                 like1.parameters = parameters

@@ -220,8 +220,6 @@ class PEPPPlotsDAG:
     outputsnr: bool
         Set whether to output the injected and recovered signal-to-noise
         ratios. Defaults to True.
-    numba: bool
-        Set whether or not to use the likelihood with numba enabled.
     """
 
     def __init__(
@@ -238,7 +236,6 @@ class PEPPPlotsDAG:
         sampler_kwargs=None,
         freqrange=(10.0, 750.0),
         outputsnr=True,
-        numba=False,
     ):
 
         if isinstance(prior, dict):
@@ -284,7 +281,6 @@ class PEPPPlotsDAG:
         self.sampler = sampler
         self.sampler_kwargs = sampler_kwargs
         self.outputsnr = outputsnr
-        self.numba = numba
         self.create_config()
 
         # create the DAG for cwinpy_pe jobs
@@ -413,7 +409,6 @@ class PEPPPlotsDAG:
 
         self.config["pe"] = {}
         self.config["pe"]["results"] = str(self.resultsdir)
-        self.config["pe"]["numba"] = str(self.numba)
 
         # set fake data
         if "h0" in self.prior or "c22" in self.prior or "q22" in self.prior:

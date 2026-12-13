@@ -2,6 +2,7 @@
 Classes providing likelihood functions.
 """
 
+import math
 import re
 from copy import deepcopy
 
@@ -9,10 +10,9 @@ import bilby
 import lal
 import numpy as np
 from astropy.time import Time
-from numba import jit, types
-from numba.typed import Dict as numbadict
 from packaging.version import Version
 from scipy.linalg import lu_solve
+from scipy.special import gammaln
 
 from ..data import HeterodynedData, MultiHeterodynedData
 from ..parfile import (
@@ -23,13 +23,55 @@ from ..parfile import (
     is_alias_param,
 )
 from ..signal import HeterodynedCWSimulator
-from ..utils import logfactorial
+from .fastlikelihood import (
+    MODE_C21,
+    MODE_C22_PHI0,
+    MODE_C22_PHI22,
+    MODE_H0,
+    MODE_Q22,
+    MODE_ZERO,
+    SLOT_C21,
+    SLOT_C22,
+    SLOT_COSIOTA,
+    SLOT_DIST,
+    SLOT_F0,
+    SLOT_H0,
+    SLOT_IOTA,
+    SLOT_PHI0,
+    SLOT_PHI21,
+    SLOT_PHI22,
+    SLOT_PSI,
+    SLOT_Q22,
+    amp_only_log_likelihood,
+    fast_gr_log_likelihood,
+    phase_log_likelihood,
+)
 
 # from bilby 2.7.0 log_likelihood could be passed parameters directly
 BILBY_OLD_LIKELIHOOD_BEHAVIOUR = Version(bilby.__version__) < Version("2.7.0")
 
 _INT_RE = re.compile(r"\d+")
 _UNDERSCORE_RE = re.compile(r"_")
+
+
+Q22_TO_H0_FACTOR = (
+    16.0 * (math.pi**2) * lal.G_SI / (lal.C_SI**4) * math.sqrt(8.0 * math.pi / 15.0)
+)
+
+_GR_KEY_TO_SLOT = {
+    "H0": SLOT_H0,
+    "C22": SLOT_C22,
+    "C21": SLOT_C21,
+    "Q22": SLOT_Q22,
+    "DIST": SLOT_DIST,
+    "F0": SLOT_F0,
+    "PHI0": SLOT_PHI0,
+    "PHI22": SLOT_PHI22,
+    "PHI21": SLOT_PHI21,
+    "PSI": SLOT_PSI,
+    "COSIOTA": SLOT_COSIOTA,
+    "IOTA": SLOT_IOTA,
+}
 
 
 class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
@@ -64,9 +106,6 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
     roq: bool
         Set to True if wanting to use reduced order quadrature for generating
         the likelihood. Defaults to False.
-    numba: bool
-        Boolean to set whether to use the `numba` JIT compiled version of the
-        likelihood function.
     """
 
     # a set of parameters that define the "amplitude" of the signal (i.e.,
@@ -202,9 +241,7 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
     # the parameters that are held as vectors
     VECTOR_PARAMS = ["F", "GLEP", "GLPH", "GLF0", "GLF1", "GLF2", "GLF0D", "GLTD", "FB"]
 
-    def __init__(
-        self, data, priors, likelihood="studentst", roq=False, numba=False, **kwargs
-    ):
+    def __init__(self, data, priors, likelihood="studentst", roq=False, **kwargs):
 
         # initialise likelihood class
         if BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
@@ -246,7 +283,6 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         self.likelihood = likelihood
         self.roq = roq
         self._noise_log_likelihood = -np.inf  # initialise noise log likelihood
-        self.numba = numba
 
         # check if prior includes (non-DeltaFunction) non-amplitude parameters,
         # i.e., will the phase evolution have to be included in the search,
@@ -331,14 +367,13 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
             newpar = deepcopy(het.par)
             self.basepars.append(newpar)
 
-        # set the pre-summed products of the data and antenna patterns
-        self.dot_products()
-
         # pre-setup caching
         self._setup_model_evaluation()
 
+        # set the pre-summed products of the data and antenna patterns
+        self.dot_products()
+
     def _setup_model_evaluation(self):
-        # pre-sort and pre-parse prior parameter specifications once
         self._param_specs = []
         has_alias = False
         sampled_unames = set()
@@ -379,11 +414,19 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                     (pname, uname, False, None, 0, conv, scale, is_alias)
                 )
 
-        # track last-written scalar values per basepar to skip redundant SWIG calls
         self._last_par_vals = [dict() for _ in self.basepars]
 
-        # group datasets that share identical amplitude-only outputs, and
-        # prepare direct pure-Python GR amplitude evaluation when eligible
+        # Pre-build fast-GR parameter lookup arrays (for slots 0..11)
+        gr_pnames, gr_pslots, gr_pscales = [], [], []
+        for pname, uname, _, _, _, conv, scale, is_alias in self._param_specs:
+            if not is_alias and conv != "epoch" and uname in _GR_KEY_TO_SLOT:
+                gr_pnames.append(pname)
+                gr_pslots.append(_GR_KEY_TO_SLOT[uname])
+                gr_pscales.append(scale)
+        self._fast_gr_pnames = tuple(gr_pnames)
+        self._fast_gr_pslots = np.array(gr_pslots, dtype=np.intp)
+        self._fast_gr_pscales = np.array(gr_pscales, dtype=np.float64)
+
         all_amp_keys = (
             ("F0",) + tuple(self.AMPLITUDE_PARAMS) + tuple(self.NONGR_AMPLITUDE_PARAM)
         )
@@ -397,7 +440,6 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
             self._dataset_nongr.append(is_nongr)
             ff = float(het.freq_factor)
 
-            # signature of fixed amplitude-relevant parameters in het.par
             fixed_sig = tuple(
                 (k, het.par[k])
                 for k in all_amp_keys
@@ -412,23 +454,57 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                 present_keys = sampled_unames | {
                     k for k in all_amp_keys if het.par[k] is not None
                 }
-                base_vals = {
-                    k: float(het.par[k])
-                    for k in self._FAST_GR_KEYS
-                    if het.par[k] is not None
-                }
+                can_fast_gr = (
+                    not is_nongr
+                    and not has_alias
+                    and ff in (1.0, 2.0)
+                    and not any(
+                        k in present_keys for k in self._TRIAXIAL_OR_TRANSIENT_KEYS
+                    )
+                    and not ({"COSIOTA", "IOTA"} <= present_keys)
+                    and not (
+                        "H0" in sampled_unames
+                        and ("C22" in present_keys or "Q22" in present_keys)
+                    )
+                )
+
+                base_arr = np.zeros(12, dtype=np.float64)
+                for k, slot in _GR_KEY_TO_SLOT.items():
+                    if het.par[k] is not None:
+                        base_arr[slot] = float(het.par[k])
+
+                use_cosiota = int("COSIOTA" in present_keys)
+                if ff == 1.0:
+                    mode = MODE_C21 if "C21" in present_keys else MODE_ZERO
+                else:
+                    if "C22" in present_keys:
+                        mode = (
+                            MODE_C22_PHI22 if "PHI22" in present_keys else MODE_C22_PHI0
+                        )
+                    elif {"Q22", "DIST", "F0"} <= present_keys:
+                        mode = MODE_Q22
+                    else:
+                        mode = MODE_H0
+
                 self._amp_groups.append(
                     {
                         "rep_idx": idx,
+                        "dataset_indices": [],
                         "freq_factor": ff,
                         "is_nongr": is_nongr,
-                        "base_vals": base_vals,
-                        "present_keys": present_keys,
-                        "buf": np.empty(2, dtype=np.complex128),
+                        "can_fast_gr": can_fast_gr,
+                        "base_arr": base_arr,
+                        "mode": mode,
+                        "use_cosiota": use_cosiota,
+                        "packed_prods": None,
                     }
                 )
 
-            self._dataset_amp_group.append(group_map[sig])
+            gid = group_map[sig]
+            self._amp_groups[gid]["dataset_indices"].append(idx)
+            self._dataset_amp_group.append(gid)
+
+        self._all_fast_gr = all(g["can_fast_gr"] for g in self._amp_groups)
 
     @property
     def likelihood(self):
@@ -455,6 +531,8 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
             self.__likelihood = "studentst"
         else:
             self.__likelihood = "gaussian"
+
+        self._is_gaussian = int(self.__likelihood == "gaussian")
 
     @property
     def roq(self):
@@ -560,152 +638,163 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         are similar products.
         """
 
-        self.products = []  # list of products for each data set
-        self._cached_data = []  # cached data products for likelihoods
+        self.products = []
+        self._cached_data = []
+        self._noise_log_likelihood = -np.inf
+        self._logl_norm = 0.0
 
-        # loop over HeterodynedData and model functions
-        for data, model in zip(self.data, self.models):
+        for didx, (data, model) in enumerate(zip(self.data, self.models)):
+            is_nongr = (
+                self._dataset_nongr[didx]
+                if hasattr(self, "_dataset_nongr")
+                else (self.nonGR or bool(model._check_nonGR(data.par)))
+            )
+            prods = {}
+            self.products.append(prods)
+
+            knames = (
+                ["d", "Tp", "Tc", "Vx", "Vy", "Sb", "Sl"]
+                if is_nongr
+                else ["d", "Tp", "Tc"]
+            )
+            for i, a in enumerate(knames):
+                for b in knames[::-1][: len(knames) - i]:
+                    kname = a + "dot" + b
+                    dtype = np.complex128 if ("d" in (a, b) and a != b) else np.float64
+                    prods[kname] = np.zeros(data.num_chunks, dtype=dtype)
+
+            t0 = float(model.resp.t0)
+            ftimes = np.arange(0.0, lal.DAYSID_SI, lal.DAYSID_SI / model.resp.ntimebins)
+
+            d_arr = np.ascontiguousarray(data.data, dtype=np.complex128)
+            cps = np.ascontiguousarray(data.change_point_indices, dtype=np.intp)
+            chls = np.ascontiguousarray(data.chunk_lengths, dtype=np.intp)
+            stds_arr = np.ascontiguousarray(data.stds, dtype=np.float64)
+            times_arr = data.times.value
+
+            for i, (cpidx, cplen) in enumerate(zip(cps, chls)):
+                stdstrue = stds_arr[cpidx : cpidx + cplen]
+                stds = stdstrue if self._is_gaussian else 1.0
+                inttimes = times_arr[cpidx : cpidx + cplen] - t0
+
+                rs = {
+                    "d": d_arr[cpidx : cpidx + cplen],
+                    "Tp": np.interp(
+                        inttimes, ftimes, model.resp.fplus.data, period=lal.DAYSID_SI
+                    ),
+                    "Tc": np.interp(
+                        inttimes, ftimes, model.resp.fcross.data, period=lal.DAYSID_SI
+                    ),
+                }
+                if is_nongr:
+                    rs["Vx"] = np.interp(
+                        inttimes, ftimes, model.resp.fx.data, period=lal.DAYSID_SI
+                    )
+                    rs["Vy"] = np.interp(
+                        inttimes, ftimes, model.resp.fy.data, period=lal.DAYSID_SI
+                    )
+                    rs["Sb"] = np.interp(
+                        inttimes, ftimes, model.resp.fb.data, period=lal.DAYSID_SI
+                    )
+                    rs["Sl"] = np.interp(
+                        inttimes, ftimes, model.resp.fl.data, period=lal.DAYSID_SI
+                    )
+
+                for j, a in enumerate(knames):
+                    ra = rs[a] / stds
+                    for b in knames[::-1][: len(knames) - j]:
+                        kname = a + "dot" + b
+                        rb = rs[b] / stds
+                        if kname == "ddotd":
+                            prods[kname][i] = np.vdot(ra, rb).real
+                        else:
+                            prods[kname][i] = np.dot(ra, rb)
+
+                # Accumulate constant log-likelihood normalisation
+                if self._is_gaussian:
+                    self._logl_norm -= int(cplen) * math.log(
+                        lal.TWOPI * (float(stdstrue[0]) ** 2)
+                    )
+                else:
+                    self._logl_norm += (
+                        float(gammaln(int(cplen))) - lal.LN2 - int(cplen) * lal.LNPI
+                    )
+
+            inv_vars = (
+                np.ascontiguousarray(1.0 / data.vars, dtype=np.float64)
+                if self._is_gaussian
+                else np.empty(0, dtype=np.float64)
+            )
             self._cached_data.append(
                 (
-                    data.data,
+                    d_arr,
                     data.num_chunks,
-                    np.asarray(data.change_point_indices, dtype=np.intp),
-                    np.asarray(data.chunk_lengths, dtype=np.intp),
-                    data.stds,
+                    cps,
+                    chls,
+                    stds_arr,
+                    inv_vars,
+                    prods["ddotd"],
                     data.freq_factor,
                 )
             )
 
-            if not self.numba or self.roq:
-                self.products.append(dict())
-            else:
-                dreal = numbadict.empty(
-                    key_type=types.unicode_type, value_type=types.float64[:]
-                )
-                dcomplex = numbadict.empty(
-                    key_type=types.unicode_type, value_type=types.complex128[:]
-                )
-                self.products.append([dreal, dcomplex])
+        if hasattr(self, "_amp_groups"):
+            self._pack_amp_group_products()
 
-            # initialise arrays in dictionary (Tp and Tc are the tensor plus
-            # and cross, Vx and Vy are the vector "x" and "y", Sl and Sb are
-            # the scalar longitudinal and breathing, d is the data)
-            knames = ["d", "Tp", "Tc", "Vx", "Vy", "Sb", "Sl"]
-            for i, a in enumerate(knames):
-                for b in knames[::-1][: len(knames) - i]:
-                    kname = a + "dot" + b
-                    if "d" in [a, b] and a != b:
-                        dtype = "complex128"
-                    else:
-                        dtype = "f8"
+    def _pack_amp_group_products(self):
+        modes = ("Tp", "Tc", "Vx", "Vy", "Sb", "Sl")
+        fast_tuples = []
 
-                        # set "whitened" versions of the antenna pattern product
-                        # for SNR calculations, for when using the Students-t
-                        # likelihood
-                        if "d" not in [a, b]:
-                            if not self.numba or self.roq:
-                                self.products[-1][kname + "White"] = np.zeros(
-                                    data.num_chunks, dtype=dtype
-                                )
-                            else:
-                                self.products[-1][0][kname + "White"] = np.zeros(
-                                    data.num_chunks, dtype=dtype
-                                )
+        for group in self._amp_groups:
+            blocks = []
+            is_nongr = group["is_nongr"]
+            ncols = 35 if is_nongr else 9
 
-                    if not self.numba or self.roq:
-                        self.products[-1][kname] = np.zeros(
-                            data.num_chunks, dtype=dtype
-                        )
-                    else:
-                        if dtype == "f8":
-                            self.products[-1][0][kname] = np.zeros(
-                                data.num_chunks, dtype=dtype
-                            )
-                        else:
-                            self.products[-1][1][kname] = np.zeros(
-                                data.num_chunks, dtype=dtype
-                            )
+            for didx in group["dataset_indices"]:
+                prods = self.products[didx]
+                chls = self._cached_data[didx][3]
+                n_chunks = len(chls)
+                blk = np.empty((n_chunks, ncols), dtype=np.float64)
+                blk[:, 0] = chls
+                blk[:, 1] = prods["ddotd"]
 
-            # loop over "chunks" into which each data set has been split
-            for i, cpidx, cplen in zip(
-                range(data.num_chunks), data.change_point_indices, data.chunk_lengths
-            ):
-                # set the noise standard deviation for a Gaussian likelihood
-                stdstrue = data.stds[cpidx : cpidx + cplen]
-                stds = stdstrue if self.likelihood == "gaussian" else 1.0
+                if not is_nongr:
+                    blk[:, 2] = prods["TpdotTp"]
+                    blk[:, 3] = prods["TcdotTc"]
+                    blk[:, 4] = 2.0 * prods["TpdotTc"]
+                    blk[:, 5] = 2.0 * prods["ddotTp"].real
+                    blk[:, 6] = 2.0 * prods["ddotTp"].imag
+                    blk[:, 7] = 2.0 * prods["ddotTc"].real
+                    blk[:, 8] = 2.0 * prods["ddotTc"].imag
+                else:
+                    for a in range(6):
+                        blk[:, 2 + a] = prods[f"{modes[a]}dot{modes[a]}"]
+                    col = 8
+                    for a in range(6):
+                        for b in range(a + 1, 6):
+                            blk[:, col] = 2.0 * prods[f"{modes[a]}dot{modes[b]}"]
+                            col += 1
+                    for a in range(6):
+                        dp = prods[f"ddot{modes[a]}"]
+                        blk[:, 23 + 2 * a] = 2.0 * dp.real
+                        blk[:, 23 + 2 * a + 1] = 2.0 * dp.imag
 
-                # get the interpolated response functions
-                t0 = float(model.resp.t0)
+                blocks.append(blk)
 
-                # interpolation times
-                ftimes = np.arange(
-                    0.0, lal.DAYSID_SI, lal.DAYSID_SI / model.resp.ntimebins
-                )
-                inttimes = data.times[cpidx : cpidx + cplen].value - t0
-
-                # dictionary of chunk data and antenna responses
-                rs = dict()
-                rs["d"] = data.data[cpidx : cpidx + cplen]
-                rs["Tp"] = np.interp(
-                    inttimes, ftimes, model.resp.fplus.data, period=lal.DAYSID_SI
-                )
-                rs["Tc"] = np.interp(
-                    inttimes, ftimes, model.resp.fcross.data, period=lal.DAYSID_SI
-                )
-                rs["Vx"] = np.interp(
-                    inttimes, ftimes, model.resp.fx.data, period=lal.DAYSID_SI
-                )
-                rs["Vy"] = np.interp(
-                    inttimes, ftimes, model.resp.fy.data, period=lal.DAYSID_SI
-                )
-                rs["Sb"] = np.interp(
-                    inttimes, ftimes, model.resp.fb.data, period=lal.DAYSID_SI
-                )
-                rs["Sl"] = np.interp(
-                    inttimes, ftimes, model.resp.fl.data, period=lal.DAYSID_SI
+            mat = np.ascontiguousarray(np.vstack(blocks), dtype=np.float64)
+            if self._is_gaussian:
+                # Gaussian chi-squared is linear in dot products -> collapse to 1 row
+                mat = np.ascontiguousarray(
+                    mat.sum(axis=0, keepdims=True), dtype=np.float64
                 )
 
-                # get all required combinations of responses and data
-                for j, a in enumerate(knames):
-                    for b in knames[::-1][: len(knames) - j]:
-                        kname = a + "dot" + b
-                        if not self.numba or self.roq:
-                            if kname == "ddotd":
-                                # complex conjugate dot product for data
-                                self.products[-1][kname][i] = np.vdot(
-                                    rs[a] / stds, rs[b] / stds
-                                ).real
-                            else:
-                                self.products[-1][kname][i] = np.dot(
-                                    rs[a] / stds, rs[b] / stds
-                                )
+            group["packed_prods"] = mat
+            if group["can_fast_gr"]:
+                fast_tuples.append(
+                    (group["base_arr"], group["mode"], group["use_cosiota"], mat)
+                )
 
-                            if "d" not in [a, b]:
-                                # get "whitened" versions for Students-t likelihood
-                                self.products[-1][kname + "White"][i] = np.dot(
-                                    rs[a] / stdstrue, rs[b] / stdstrue
-                                )
-                        else:
-                            if kname == "ddotd":
-                                # complex conjugate dot product for data
-                                self.products[-1][0][kname][i] = np.vdot(
-                                    rs[a] / stds, rs[b] / stds
-                                ).real
-                            else:
-                                if "d" in [a, b]:
-                                    self.products[-1][1][kname][i] = np.dot(
-                                        rs[a] / stds, rs[b] / stds
-                                    )
-                                else:
-                                    self.products[-1][0][kname][i] = np.dot(
-                                        rs[a] / stds, rs[b] / stds
-                                    )
-
-                            if "d" not in [a, b]:
-                                # get "whitened" versions for Students-t likelihood
-                                self.products[-1][0][kname + "White"][i] = np.dot(
-                                    rs[a] / stdstrue, rs[b] / stdstrue
-                                )
+        self._fast_gr_groups = tuple(fast_tuples)
 
     def log_likelihood(self, parameters: dict = None):
         """
@@ -730,363 +819,96 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         elif BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
             parameters = self.parameters
 
-        converted = self._convert_parameters(parameters)
-        amp_only = not self.include_phase and not self.roq
-        amp_cache = {}
+        # Fast single-call Cython path for standard GR amplitude-only searches
+        if not self.include_phase and not self.roq:
+            if self._all_fast_gr:
+                return fast_gr_log_likelihood(
+                    parameters,
+                    self._fast_gr_groups,
+                    self._fast_gr_pnames,
+                    self._fast_gr_pslots,
+                    self._fast_gr_pscales,
+                    self._is_gaussian,
+                    self._logl_norm,
+                    Q22_TO_H0_FACTOR,
+                )
 
-        # loop over the data and models
-        for didx, (data, model, prods) in enumerate(
-            zip(self._cached_data, self.models, self.products)
-        ):
-            # unpacked cached data products
-            d_arr, n_chunks, cps, chls, stds_arr, freq_factor = data
-            is_nongr = self._dataset_nongr[didx]
-
-            if amp_only:
-                gid = self._dataset_amp_group[didx]
-                m = amp_cache.get(gid)
-
-                if m is None:
-                    group = self._amp_groups[gid]
-                    rep_idx = group["rep_idx"]
-                    par = self._update_par(rep_idx, parameters, converted)
-                    m = self.models[rep_idx].model(
-                        par,
-                        outputampcoeffs=True,
-                        freqfactor=freq_factor,
-                        nonGR=is_nongr,
-                    )
-                    amp_cache[gid] = m
-            else:
-                par = self._update_par(didx, parameters, converted)
-                m = model.model(
+            # Fallback amplitude-only path (non-GR, triaxial I21/I31, or aliases)
+            converted = self._convert_parameters(parameters)
+            loglikelihood = self._logl_norm
+            for group in self._amp_groups:
+                rep_idx = group["rep_idx"]
+                par = self._update_par(rep_idx, parameters, converted)
+                m = self.models[rep_idx].model(
                     par,
-                    outputampcoeffs=False,
-                    updateSSB=self.update_ssb,
-                    updateBSB=self.include_binary,
-                    updateglphase=self.include_glitch,
-                    freqfactor=freq_factor,
-                    nonGR=is_nongr,
+                    outputampcoeffs=True,
+                    freqfactor=group["freq_factor"],
+                    nonGR=group["is_nongr"],
                 )
+                m_c = np.ascontiguousarray(m, dtype=np.complex128)
+                loglikelihood += amp_only_log_likelihood(
+                    m_c,
+                    group["packed_prods"],
+                    self._is_gaussian,
+                    int(group["is_nongr"]),
+                )
+            return loglikelihood
 
-            # calculate the likelihood
-            if self.numba and not self.roq:
-                loglikelihood += self._log_likelihood_numba(
-                    d_arr,
-                    n_chunks,
-                    cps,
-                    chls,
-                    m,
-                    self.likelihood,
-                    prods[0],
-                    prods[1],
-                    stds_arr,
-                    self.nonGR,
-                    self.include_phase,
+        # Phase-varying or ROQ path
+        converted = self._convert_parameters(parameters)
+        loglikelihood = self._logl_norm
+
+        for didx, (data, model) in enumerate(zip(self._cached_data, self.models)):
+            d_arr, n_chunks, cps, chls, stds_arr, inv_vars, ddotd, freq_factor = data
+            is_nongr = self._dataset_nongr[didx]
+            par = self._update_par(didx, parameters, converted)
+            m = model.model(
+                par,
+                outputampcoeffs=False,
+                updateSSB=self.update_ssb,
+                updateBSB=self.include_binary,
+                updateglphase=self.include_glitch,
+                freqfactor=freq_factor,
+                nonGR=is_nongr,
+            )
+
+            if not self.roq:
+                m_c = np.ascontiguousarray(m, dtype=np.complex128)
+                loglikelihood += phase_log_likelihood(
+                    d_arr, m_c, cps, chls, ddotd, inv_vars, self._is_gaussian
                 )
             else:
-                # loop over stationary data chunks
-                for i, cpidx, cplen in zip(
-                    range(n_chunks),
-                    cps,
-                    chls,
-                ):
-                    # likelihood without pre-summed products
-                    if self.likelihood == "gaussian":
-                        stds = stds_arr[cpidx : cpidx + cplen]
-                    else:
-                        stds = 1.0 if not self.roq else np.array([1.0])
+                for i, (cpidx, cplen) in enumerate(zip(cps, chls)):
+                    var0 = (stds_arr[cpidx] ** 2) if self._is_gaussian else 1.0
 
-                    if self.include_phase and not self.roq:
-                        # data and model for chunk
-                        dd = d_arr[cpidx : cpidx + cplen] / stds
-                        mm = m[cpidx : cpidx + cplen] / stds
+                    m2nodes = self._roq_all_model2_node_indices[didx][i]
+                    m2 = (m[m2nodes] * np.conj(m[m2nodes])).real
+                    summodel = (
+                        np.vdot(
+                            lu_solve(self._roq_all_B2mat_lu[didx][i], m2),
+                            self._roq_all_Bvec[didx][i],
+                        ).real
+                        / var0
+                    )
 
-                        summodel = np.vdot(mm, mm).real
-                        sumdatamodel = np.vdot(dd, mm).real
-                    elif self.roq:
-                        m2nodes = self._roq_all_model2_node_indices[didx][i]
-                        m2 = (m[m2nodes] * np.conj(m[m2nodes])).real
-                        summodel = (
-                            np.vdot(
-                                lu_solve(self._roq_all_B2mat_lu[didx][i], m2),
-                                self._roq_all_Bvec[didx][i],
-                            ).real
-                            / stds[0] ** 2
-                        )
+                    mr = m[self._roq_all_real_node_indices[didx][i]].real
+                    mi = m[self._roq_all_imag_node_indices[didx][i]].imag
+                    sumdatamodel = (
+                        np.vdot(
+                            lu_solve(self._roq_all_Bmat_lu_real[didx][i], mr),
+                            self._roq_all_Dvec_real[didx][i],
+                        ).real
+                        + np.vdot(
+                            lu_solve(self._roq_all_Bmat_lu_imag[didx][i], mi),
+                            self._roq_all_Dvec_imag[didx][i],
+                        ).real
+                    ) / var0
 
-                        mr = m[self._roq_all_real_node_indices[didx][i]].real
-                        mi = m[self._roq_all_imag_node_indices[didx][i]].imag
-
-                        sumdatamodel = (
-                            np.vdot(
-                                lu_solve(self._roq_all_Bmat_lu_real[didx][i], mr),
-                                self._roq_all_Dvec_real[didx][i],
-                            ).real
-                            + np.vdot(
-                                lu_solve(self._roq_all_Bmat_lu_imag[didx][i], mi),
-                                self._roq_all_Dvec_imag[didx][i],
-                            ).real
-                        ) / stds[0] ** 2
-                    else:
-                        # likelihood with pre-summed products
-                        mp = m[0]  # tensor plus model component
-                        mc = m[1]  # tensor cross model component
-
-                        summodel = (
-                            prods["TpdotTp"][i] * (mp.real**2 + mp.imag**2)
-                            + prods["TcdotTc"][i] * (mc.real**2 + mc.imag**2)
-                            + 2.0
-                            * prods["TpdotTc"][i]
-                            * (mp.real * mc.real + mp.imag * mc.imag)
-                        )
-
-                        sumdatamodel = (
-                            prods["ddotTp"][i].real * mp.real
-                            + prods["ddotTp"][i].imag * mp.imag
-                            + prods["ddotTc"][i].real * mc.real
-                            + prods["ddotTc"][i].imag * mc.imag
-                        )
-
-                        if self.nonGR:
-                            # non-GR amplitudes
-                            mx = m[2]
-                            my = m[3]
-                            mb = m[4]
-                            ml = m[5]
-
-                            summodel += (
-                                prods["VxdotVx"][i] * (mx.real**2 + mx.imag**2)
-                                + prods["VydotVy"][i] * (my.real**2 + my.imag**2)
-                                + prods["SbdotSb"][i] * (mb.real**2 + mb.imag**2)
-                                + prods["SldotSl"][i] * (ml.real**2 + ml.imag**2)
-                                + 2.0
-                                * (
-                                    prods["TpdotVx"][i]
-                                    * (mp.real * mx.real + mp.imag * mx.imag)
-                                    + prods["TpdotVy"][i]
-                                    * (mp.real * my.real + mp.imag * my.imag)
-                                    + prods["TpdotSb"][i]
-                                    * (mp.real * mb.real + mp.imag * mb.imag)
-                                    + prods["TpdotSl"][i]
-                                    * (mp.real * ml.real + mp.imag * ml.imag)
-                                    + prods["TcdotVx"][i]
-                                    * (mc.real * mx.real + mc.imag * mx.imag)
-                                    + prods["TcdotVy"][i]
-                                    * (mc.real * my.real + mc.imag * my.imag)
-                                    + prods["TcdotSb"][i]
-                                    * (mc.real * mb.real + mc.imag * mb.imag)
-                                    + prods["TcdotSl"][i]
-                                    * (mc.real * ml.real + mc.imag * ml.imag)
-                                    + prods["VxdotVy"][i]
-                                    * (mx.real * my.real + mx.imag * my.imag)
-                                    + prods["VxdotSb"][i]
-                                    * (mx.real * mb.real + mx.imag * mb.imag)
-                                    + prods["VxdotSl"][i]
-                                    * (mx.real * ml.real + mx.imag * ml.imag)
-                                    + prods["VydotSb"][i]
-                                    * (my.real * mb.real + my.imag * mb.imag)
-                                    + prods["VydotSl"][i]
-                                    * (my.real * ml.real + my.imag * ml.imag)
-                                    + prods["SbdotSl"][i]
-                                    * (mb.real * ml.real + mb.imag * ml.imag)
-                                )
-                            )
-
-                            sumdatamodel += (
-                                prods["ddotVx"][i].real * mx.real
-                                + prods["ddotVx"][i].imag * mx.imag
-                                + prods["ddotVy"][i].real * my.real
-                                + prods["ddotVy"][i].imag * my.imag
-                                + prods["ddotSb"][i].real * mb.real
-                                + prods["ddotSb"][i].imag * mb.imag
-                                + prods["ddotSl"][i].real * ml.real
-                                + prods["ddotSl"][i].imag * ml.imag
-                            )
-
-                    # compute "Chi-squared"
-                    chisquare = prods["ddotd"][i] - 2.0 * sumdatamodel + summodel
-
-                    if self.likelihood == "gaussian":
+                    chisquare = ddotd[i] - 2.0 * sumdatamodel + summodel
+                    if self._is_gaussian:
                         loglikelihood -= 0.5 * chisquare
-                        # normalisation
-                        loglikelihood -= cplen * np.log(lal.TWOPI * stds[0] ** 2)
                     else:
-                        loglikelihood += (
-                            logfactorial(cplen - 1)
-                            - lal.LN2
-                            - cplen * (lal.LNPI + np.log(chisquare))
-                        )
-
-        return loglikelihood
-
-    @staticmethod
-    @jit(nopython=True)
-    def _log_likelihood_numba(
-        data,
-        datanchunks,
-        datacps,
-        datacls,
-        model,
-        likelihood="studentst",
-        productsreal=None,
-        productscomp=None,
-        datastds=None,
-        nonGR=False,
-        includephase=False,
-    ):
-        """
-        This is a version of the standard inner loop of
-        :meth:`cwinpy.TargetedPulsarLikelihood.log_likelihood` that uses the
-        `numba <https://numba.pydata.org/>`_ JIT package to provide some
-        speed-up.
-
-        Parameters
-        ----------
-        data: array_like
-            A complex :class:`numpy.ndarray` containing data from a single
-            detector.
-        datanchunks: int
-            The number of chunks into which the data has been split.
-        datacps: array_like
-            A :class:`numpy.ndarray` containing the change point indices for
-            each chunk.
-        datacls: array_like
-            A :class:`numpy.ndarray` containing lengths of each of the chunks.
-        model: array_like
-            A complex :class:`numpy.ndarray` containing the signal model.
-        likelihood: str
-            A string stating whether to use the Student's-t or Gaussian
-            likelihood.
-        productsreal: dict
-            A numba :class:`~numba.typed.Dict` containing
-            :class:`numpy.ndarray`'s for model component dot products.
-        productscomp: dict
-            A numba :class:`~numba.typed.Dict` containing
-            :class:`numpy.ndarray`'s for data and model component dot products.
-        datastds: array_like
-            A :class:`numpy.ndarray` containing data standard deviations.
-        nonGR: bool
-            A flag to set whether using a non-GR signal.
-        includephase: bool
-            A flag specifying whether the model has a varying phase evolution.
-
-        Returns
-        -------
-        loglikelihood: float
-            The log-likelihood function calculated for that data set.
-        """
-
-        loglikelihood = 0.0
-
-        # calculate the likelihood
-        for i, cpidx, cplen in zip(range(datanchunks), datacps, datacls):
-            # loop over stationary data chunks
-
-            # likelihood without pre-summed products
-            if likelihood == "gaussian":
-                stds = datastds[cpidx : cpidx + cplen]
-
-            if includephase:
-                # data and model for chunk
-                if likelihood == "gaussian":
-                    dd = data[cpidx : cpidx + cplen] / stds
-                    mm = model[cpidx : cpidx + cplen] / stds
-                else:
-                    dd = data[cpidx : cpidx + cplen]
-                    mm = model[cpidx : cpidx + cplen]
-
-                summodel = np.vdot(mm, mm).real
-                sumdatamodel = np.vdot(dd, mm).real
-            else:
-                # likelihood with pre-summed products
-                mp = model[0]  # tensor plus model component
-                mc = model[1]  # tensor cross model component
-
-                summodel = (
-                    productsreal["TpdotTp"][i] * (mp.real**2 + mp.imag**2)
-                    + productsreal["TcdotTc"][i] * (mc.real**2 + mc.imag**2)
-                    + 2.0
-                    * productsreal["TpdotTc"][i]
-                    * (mp.real * mc.real + mp.imag * mc.imag)
-                )
-
-                sumdatamodel = (
-                    productscomp["ddotTp"][i].real * mp.real
-                    + productscomp["ddotTp"][i].imag * mp.imag
-                    + productscomp["ddotTc"][i].real * mc.real
-                    + productscomp["ddotTc"][i].imag * mc.imag
-                )
-
-                if nonGR:
-                    # non-GR amplitudes
-                    mx = model[2]
-                    my = model[3]
-                    mb = model[4]
-                    ml = model[5]
-
-                    summodel += (
-                        productsreal["VxdotVx"][i] * (mx.real**2 + mx.imag**2)
-                        + productsreal["VydotVy"][i] * (my.real**2 + my.imag**2)
-                        + productsreal["SbdotSb"][i] * (mb.real**2 + mb.imag**2)
-                        + productsreal["SldotSl"][i] * (ml.real**2 + ml.imag**2)
-                        + 2.0
-                        * (
-                            productsreal["TpdotVx"][i]
-                            * (mp.real * mx.real + mp.imag * mx.imag)
-                            + productsreal["TpdotVy"][i]
-                            * (mp.real * my.real + mp.imag * my.imag)
-                            + productsreal["TpdotSb"][i]
-                            * (mp.real * mb.real + mp.imag * mb.imag)
-                            + productsreal["TpdotSl"][i]
-                            * (mp.real * ml.real + mp.imag * ml.imag)
-                            + productsreal["TcdotVx"][i]
-                            * (mc.real * mx.real + mc.imag * mx.imag)
-                            + productsreal["TcdotVy"][i]
-                            * (mc.real * my.real + mc.imag * my.imag)
-                            + productsreal["TcdotSb"][i]
-                            * (mc.real * mb.real + mc.imag * mb.imag)
-                            + productsreal["TcdotSl"][i]
-                            * (mc.real * ml.real + mc.imag * ml.imag)
-                            + productsreal["VxdotVy"][i]
-                            * (mx.real * my.real + mx.imag * my.imag)
-                            + productsreal["VxdotSb"][i]
-                            * (mx.real * mb.real + mx.imag * mb.imag)
-                            + productsreal["VxdotSl"][i]
-                            * (mx.real * ml.real + mx.imag * ml.imag)
-                            + productsreal["VydotSb"][i]
-                            * (my.real * mb.real + my.imag * mb.imag)
-                            + productsreal["VydotSl"][i]
-                            * (my.real * ml.real + my.imag * ml.imag)
-                            + productsreal["SbdotSl"][i]
-                            * (mb.real * ml.real + mb.imag * ml.imag)
-                        )
-                    )
-
-                    sumdatamodel += (
-                        productscomp["ddotVx"][i].real * mx.real
-                        + productscomp["ddotVx"][i].imag * mx.imag
-                        + productscomp["ddotVy"][i].real * my.real
-                        + productscomp["ddotVy"][i].imag * my.imag
-                        + productscomp["ddotSb"][i].real * mb.real
-                        + productscomp["ddotSb"][i].imag * mb.imag
-                        + productscomp["ddotSl"][i].real * ml.real
-                        + productscomp["ddotSl"][i].imag * ml.imag
-                    )
-
-            # compute "Chi-squared"
-            chisquare = productsreal["ddotd"][i] - 2.0 * sumdatamodel + summodel
-
-            if likelihood == "gaussian":
-                loglikelihood -= 0.5 * chisquare
-                # normalisation
-                loglikelihood -= cplen * np.log(lal.TWOPI * stds[0] ** 2)
-            else:
-                loglikelihood += (
-                    logfactorial(cplen - 1)
-                    - lal.LN2
-                    - cplen * (lal.LNPI + np.log(chisquare))
-                )
+                        loglikelihood -= cplen * math.log(chisquare)
 
         return loglikelihood
 
@@ -1102,36 +924,17 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         """
 
         if np.isfinite(self._noise_log_likelihood):
-            # return cached version of the noise log likelihood
             return self._noise_log_likelihood
 
-        self._noise_log_likelihood = 0.0  # the log likelihood value
+        logl = self._logl_norm
+        for data in self._cached_data:
+            _, _, _, chls, _, _, ddotd, _ = data
+            if self._is_gaussian:
+                logl -= 0.5 * float(np.sum(ddotd))
+            else:
+                logl -= float(np.dot(chls, np.log(ddotd)))
 
-        # loop over the data and models
-        for data, prods in zip(self._cached_data, self.products):
-            _, n_chunks, cps, chls, stds_arr, _ = data
-
-            # calculate the likelihood
-            for i, cpidx, cplen in zip(range(n_chunks), cps, chls):
-                # loop over stationary data chunks
-                if self.numba and not self.roq:
-                    ddotd = prods[0]["ddotd"][i]
-                else:
-                    ddotd = prods["ddotd"][i]
-                if self.likelihood == "gaussian":
-                    self._noise_log_likelihood -= 0.5 * ddotd
-                    # normalisation
-                    self._noise_log_likelihood -= cplen * np.log(
-                        lal.TWOPI * (stds_arr[cpidx] ** 2)
-                    )
-                else:
-                    self._noise_log_likelihood += (
-                        logfactorial(cplen - 1)
-                        - lal.LN2
-                        - cplen * lal.LNPI
-                        - cplen * np.log(ddotd)
-                    )
-
+        self._noise_log_likelihood = logl
         return self._noise_log_likelihood
 
     def _convert_parameters(self, parameters):
