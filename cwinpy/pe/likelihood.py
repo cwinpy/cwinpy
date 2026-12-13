@@ -28,6 +28,9 @@ from ..utils import logfactorial
 # from bilby 2.7.0 log_likelihood could be passed parameters directly
 BILBY_OLD_LIKELIHOOD_BEHAVIOUR = Version(bilby.__version__) < Version("2.7.0")
 
+_INT_RE = re.compile(r"\d+")
+_UNDERSCORE_RE = re.compile(r"_")
+
 
 class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
     """
@@ -168,6 +171,31 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         "FB",
     ]
 
+    _FAST_GR_KEYS = (
+        "H0",
+        "C22",
+        "C21",
+        "Q22",
+        "DIST",
+        "F0",
+        "PHI0",
+        "PHI22",
+        "PHI21",
+        "PSI",
+        "COSIOTA",
+        "IOTA",
+    )
+
+    _TRIAXIAL_OR_TRANSIENT_KEYS = (
+        "I21",
+        "I31",
+        "LAMBDA",
+        "COSTHETA",
+        "THETA",
+        "TRANSIENTSTARTTIME",
+        "TRANSIENTTAU",
+    )
+
     # the set of transient source parameters
     TRANSIENT_PARAMS = ["TRANSIENTSTARTTIME", "TRANSIENTTAU"]
 
@@ -305,6 +333,102 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
 
         # set the pre-summed products of the data and antenna patterns
         self.dot_products()
+
+        # pre-setup caching
+        self._setup_model_evaluation()
+
+    def _setup_model_evaluation(self):
+        # pre-sort and pre-parse prior parameter specifications once
+        self._param_specs = []
+        has_alias = False
+        sampled_unames = set()
+
+        sorted_keys = sorted(
+            self.priors.keys(),
+            key=lambda k: (is_alias_param(k.upper()), k.upper()),
+        )
+        for pname in sorted_keys:
+            if isinstance(self.priors[pname], bilby.core.prior.Constraint):
+                continue
+
+            uname = pname.upper()
+            is_alias = is_alias_param(uname)
+            has_alias = has_alias or is_alias
+            sampled_unames.add(get_real_param_from_alias(uname))
+
+            if not is_alias and self._is_vector_param(uname):
+                vname, vpos = self._vector_param_name_index(uname)
+                self._param_specs.append(
+                    (pname, uname, True, vname, vpos, "none", 1.0, False)
+                )
+            else:
+                conv = "none"
+                scale = 1.0
+                if (
+                    uname in TEMPOUNITS
+                    and str(TEMPOUNITS[uname]) == self.priors[pname].unit
+                ):
+                    if uname in EPOCHPARS:
+                        conv = "epoch"
+                    else:
+                        conv = "scale"
+                        scale = float(
+                            (1.0 * TEMPOUNITS[uname]).to(PPUNITS[uname]).value
+                        )
+                self._param_specs.append(
+                    (pname, uname, False, None, 0, conv, scale, is_alias)
+                )
+
+        # track last-written scalar values per basepar to skip redundant SWIG calls
+        self._last_par_vals = [dict() for _ in self.basepars]
+
+        # group datasets that share identical amplitude-only outputs, and
+        # prepare direct pure-Python GR amplitude evaluation when eligible
+        all_amp_keys = (
+            ("F0",) + tuple(self.AMPLITUDE_PARAMS) + tuple(self.NONGR_AMPLITUDE_PARAM)
+        )
+        group_map = {}
+        self._dataset_amp_group = []
+        self._amp_groups = []
+        self._dataset_nongr = []
+
+        for idx, (het, model) in enumerate(zip(self.data, self.models)):
+            is_nongr = self.nonGR or bool(model._check_nonGR(het.par))
+            self._dataset_nongr.append(is_nongr)
+            ff = float(het.freq_factor)
+
+            # signature of fixed amplitude-relevant parameters in het.par
+            fixed_sig = tuple(
+                (k, het.par[k])
+                for k in all_amp_keys
+                if k not in sampled_unames and het.par[k] is not None
+            )
+            sig = (ff, is_nongr, fixed_sig)
+
+            if sig not in group_map:
+                gid = len(self._amp_groups)
+                group_map[sig] = gid
+
+                present_keys = sampled_unames | {
+                    k for k in all_amp_keys if het.par[k] is not None
+                }
+                base_vals = {
+                    k: float(het.par[k])
+                    for k in self._FAST_GR_KEYS
+                    if het.par[k] is not None
+                }
+                self._amp_groups.append(
+                    {
+                        "rep_idx": idx,
+                        "freq_factor": ff,
+                        "is_nongr": is_nongr,
+                        "base_vals": base_vals,
+                        "present_keys": present_keys,
+                        "buf": np.empty(2, dtype=np.complex128),
+                    }
+                )
+
+            self._dataset_amp_group.append(group_map[sig])
 
     @property
     def likelihood(self):
@@ -606,57 +730,44 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         elif BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
             parameters = self.parameters
 
-        didx = 0
+        converted = self._convert_parameters(parameters)
+        amp_only = not self.include_phase and not self.roq
+        amp_cache = {}
+
         # loop over the data and models
-        for data, model, prods, par in zip(
-            self._cached_data, self.models, self.products, self.basepars
+        for didx, (data, model, prods) in enumerate(
+            zip(self._cached_data, self.models, self.products)
         ):
             # unpacked cached data products
             d_arr, n_chunks, cps, chls, stds_arr, freq_factor = data
+            is_nongr = self._dataset_nongr[didx]
 
-            # update parameters in the base par
-            # - set non-alias (real) parameters first, then alias parameters
-            #   (since alias parameters may depend on real parameter values)
-            # - set parameters alphabetically to permit ordering e.g. of aliases-of-aliases
-            for pname, pval in sorted(
-                parameters.items(),
-                key=lambda item: (is_alias_param(item[0].upper()), item[0].upper()),
-            ):
-                if isinstance(self.priors[pname], bilby.core.prior.Constraint):
-                    continue
-                if self._is_vector_param(pname.upper()):
-                    name = self._vector_param_name_index(pname.upper())[0]
-                    par[name] = self._parse_vector_param(par, pname.upper(), pval)
-                else:
-                    if (
-                        pname.upper() in TEMPOUNITS.keys()
-                        and str(TEMPOUNITS[pname.upper()]) == self.priors[pname].unit
-                    ):
-                        if pname.upper() in EPOCHPARS:
-                            # conversions are required from MJD to GPS seconds for epoch parameters
-                            par[pname.upper()] = Time(
-                                pval, format="mjd", scale="tt"
-                            ).gps
-                        else:
-                            # convert units as required
-                            par[pname.upper()] = (
-                                (pval * TEMPOUNITS[pname.upper()])
-                                .to(PPUNITS[pname.upper()])
-                                .value
-                            )
-                    else:
-                        # make sure values are floats
-                        par[pname.upper()] = float(pval)
+            if amp_only:
+                gid = self._dataset_amp_group[didx]
+                m = amp_cache.get(gid)
 
-            # calculate the model
-            m = model.model(
-                deepcopy(par),
-                outputampcoeffs=(not self.include_phase and not self.roq),
-                updateSSB=self.update_ssb,
-                updateBSB=self.include_binary,
-                updateglphase=self.include_glitch,
-                freqfactor=freq_factor,
-            )
+                if m is None:
+                    group = self._amp_groups[gid]
+                    rep_idx = group["rep_idx"]
+                    par = self._update_par(rep_idx, parameters, converted)
+                    m = self.models[rep_idx].model(
+                        par,
+                        outputampcoeffs=True,
+                        freqfactor=freq_factor,
+                        nonGR=is_nongr,
+                    )
+                    amp_cache[gid] = m
+            else:
+                par = self._update_par(didx, parameters, converted)
+                m = model.model(
+                    par,
+                    outputampcoeffs=False,
+                    updateSSB=self.update_ssb,
+                    updateBSB=self.include_binary,
+                    updateglphase=self.include_glitch,
+                    freqfactor=freq_factor,
+                    nonGR=is_nongr,
+                )
 
             # calculate the likelihood
             if self.numba and not self.roq:
@@ -806,8 +917,6 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
                             - lal.LN2
                             - cplen * (lal.LNPI + np.log(chisquare))
                         )
-
-            didx += 1
 
         return loglikelihood
 
@@ -1025,6 +1134,50 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
 
         return self._noise_log_likelihood
 
+    def _convert_parameters(self, parameters):
+        """
+        Helper function to convert parameters.
+        """
+
+        converted = {}
+        for pname, uname, _, _, _, conv, scale, _ in self._param_specs:
+            if pname not in parameters:
+                continue
+            pval = parameters[pname]
+            if conv == "scale":
+                converted[uname] = float(pval) * scale
+            elif conv == "epoch":
+                converted[uname] = Time(pval, format="mjd", scale="tt").gps
+            else:
+                converted[uname] = float(pval)
+        return converted
+
+    def _update_par(self, idx, parameters, converted):
+        """
+        Helper function to update par values.
+        """
+
+        par = self.basepars[idx]
+        last_vals = self._last_par_vals[idx]
+        for pname, uname, is_vec, vname, vpos, _, _, is_alias in self._param_specs:
+            if pname not in parameters:
+                continue
+            val = converted[uname]
+            if is_vec:
+                vec = np.array(par[vname])
+                if vpos + 1 > len(vec):
+                    vec = np.pad(vec, (0, vpos + 1 - len(vec)))
+                vec[vpos] = val
+                par[vname] = vec
+            elif is_alias:
+                par[uname] = val
+                last_vals.pop(get_real_param_from_alias(uname), None)
+            else:
+                if last_vals.get(uname) != val:
+                    par[uname] = val
+                    last_vals[uname] = val
+        return par
+
     @staticmethod
     def _is_vector_param(name):
         """
@@ -1032,12 +1185,12 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         """
 
         # check for integers in name
-        intvals = re.findall(r"\d+", name)
+        intvals = re.findall(_INT_RE, name)
         if len(intvals) == 0:
             return False
 
         # strip out any underscores from name and remove trailing index
-        noscores = re.sub("_", "", name)[: -len(intvals[-1])]
+        noscores = re.sub(_UNDERSCORE_RE, "", name)[: -len(intvals[-1])]
 
         if noscores in TargetedPulsarLikelihood.VECTOR_PARAMS:
             return True
@@ -1050,11 +1203,11 @@ class TargetedPulsarLikelihood(bilby.core.likelihood.Likelihood):
         Get the vector parameter name (stripped of the position)
         """
 
-        intvals = re.findall(r"\d+", name)
+        intvals = re.findall(_INT_RE, name)
         intval = int(intvals[-1])
 
         # strip out any underscores from name and remove trailing index
-        noscores = re.sub("_", "", name)[: -len(intvals[-1])]
+        noscores = re.sub(_UNDERSCORE_RE, "", name)[: -len(intvals[-1])]
 
         # glitch values start from 1 so subtract 1 from pos
         if name[:2] == "GL":
