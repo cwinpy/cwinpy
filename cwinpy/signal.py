@@ -6,6 +6,7 @@ import lalpulsar
 import numpy as np
 from packaging.version import Version
 
+from .heterodyne.fastheterodyne import fast_heterodyne
 from .parfile import PulsarParameters
 from .utils import (
     TEMPO2_GW_ALIASES,
@@ -16,8 +17,26 @@ from .utils import (
     is_par_file,
 )
 
+LALPULSAR_OLD_PEPOCH = Version(lalpulsar.__version__) <= Version("7.1.0")
+
 
 class HeterodynedCWSimulator(object):
+    # non-GR amplitude parameters
+    _NONGR_PARAMS = (
+        "HPLUS",
+        "HCROSS",
+        "HVECTORX",
+        "HVECTORY",
+        "HSCALARB",
+        "HSCALARL",
+        "HPLUS_F",
+        "HCROSS_F",
+        "HVECTORX_F",
+        "HVECTORY_F",
+        "HSCALARB_F",
+        "HSCALARL_F",
+    )
+
     def __init__(
         self,
         par=None,
@@ -401,6 +420,7 @@ class HeterodynedCWSimulator(object):
         outputampcoeffs=False,
         roq=False,
         phase_only=False,
+        nonGR=None,
     ):
         """
         Compute the heterodyned strain model using
@@ -446,6 +466,9 @@ class HeterodynedCWSimulator(object):
         phase_only: bool
             Just return the phase evolution of the signal. If a ``newpar`` is
             supplied it will return the phase difference.
+        nonGR: bool
+            Set whether using a non-GR model or not. If not given, this will be
+            worked out from the parameters.
 
         Returns
         -------
@@ -456,10 +479,13 @@ class HeterodynedCWSimulator(object):
         if newpar is not None:
             parupdate, parfile = self._read_par(newpar)
         else:
-            parupdate = deepcopy(self.hetpar)
+            parupdate = self.hetpar
 
         # get signal amplitude model
-        self.__nonGR = self._check_nonGR(parupdate)
+        if nonGR is None:
+            self.__nonGR = self._check_nonGR(parupdate)
+        else:
+            self.__nonGR = int(bool(nonGR))
 
         if not phase_only:
             compstrain = lalpulsar.HeterodynedPulsarGetAmplitudeModel(
@@ -479,17 +505,16 @@ class HeterodynedCWSimulator(object):
         ):
             return compstrain.data.data
         else:
-            from .heterodyne.fastheterodyne import fast_heterodyne
-
             origpar = None
             if not self.usetempo2:
                 # use LAL function for phase calculation
                 origpar = self.hetpar
 
                 if newpar is not None:
-                    if parupdate["PEPOCH"] != origpar["PEPOCH"] and Version(
-                        lalpulsar.__version__
-                    ) <= Version("7.1.0"):
+                    if (
+                        parupdate["PEPOCH"] != origpar["PEPOCH"]
+                        and LALPULSAR_OLD_PEPOCH
+                    ):
                         # due to a bug in XLALHeterodynedPulsarPhaseDifference
                         # in LALpulsar versions <= 7.1.0, if the epochs
                         # mismatch the frequencies must be corrected to be at
@@ -506,6 +531,10 @@ class HeterodynedCWSimulator(object):
                                     updated_freqs[j] * deltatpowu
                                 ) / math.factorial(j - i)
                                 deltatpowu *= deltat
+
+                        # perform deepcopy, so self.hetpar or newpar do not get
+                        # mutated
+                        parupdate = deepcopy(parupdate)
 
                         parupdate["F"] = updated_freqs
                         parupdate["PEPOCH"] = origpar["PEPOCH"]
@@ -738,28 +767,14 @@ class HeterodynedCWSimulator(object):
         `H0` parameter, then return 0 for a GR model.
         """
 
-        # non-GR amplitude parameters
-        nonGRparams = [
-            "HPLUS",
-            "HCROSS",
-            "HVECTORX",
-            "HVECTORY",
-            "HSCALARB",
-            "HSCALARL",
-            "HPLUS_F",
-            "HCROSS_F",
-            "HVECTORX_F",
-            "HVECTORY_F",
-            "HSCALARB_F",
-            "HSCALARL_F",
-        ]
+        pp = par.PulsarParameters()
 
-        if "H0" in par.keys():
+        if lalpulsar.PulsarCheckParam(pp, "H0"):
             # it is a GR model if it contains H0
             return 0
 
-        for param in nonGRparams:
-            if param in par.keys():
+        for param in self._NONGR_PARAMS:
+            if lalpulsar.PulsarCheckParam(pp, param):
                 return 1
 
         return 0
