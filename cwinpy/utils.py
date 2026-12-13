@@ -23,7 +23,13 @@ from solar_system_ephemerides.ephemeris import (
 )
 from solar_system_ephemerides.paths import time_ephemeris_path
 
-from ._cutils import allzero, find_change_point, logfactorial  # noqa: F401
+from ._cutils import (  # noqa: F401
+    allzero,
+    find_change_point,
+    gps_vector_to_times,
+    logfactorial,
+    times_to_gps_vector,
+)
 from .parfile import PulsarParameters
 
 #: exit code to return when checkpointing

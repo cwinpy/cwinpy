@@ -39,6 +39,7 @@ from ..utils import (
     get_psr_name,
     initialise_ephemeris,
     is_par_file,
+    times_to_gps_vector,
 )
 from .fastheterodyne import fast_heterodyne
 
@@ -1614,9 +1615,7 @@ class Heterodyne:
                         self._timecorr[unit] = tdat
 
                     # convert times to GPS time vector
-                    gpstimes = lalpulsar.CreateTimestampVector(thishet.size)
-                    for i, time in enumerate(thishet.times.value):
-                        gpstimes.data[i] = lal.LIGOTimeGPS(time)
+                    gpstimes = times_to_gps_vector(thishet.times.value)
 
                     if thishet.include_ssb:
                         ephem = origparams["EPHEM"]
@@ -1859,9 +1858,7 @@ class Heterodyne:
 
                     # convert times to GPS time vector
                     if not self.usetempo2:
-                        gpstimes = lalpulsar.CreateTimestampVector(data.size)
-                        for i, time in enumerate(data.times.value):
-                            gpstimes.data[i] = lal.LIGOTimeGPS(time)
+                        gpstimes = times_to_gps_vector(data.times.value)
 
                     # get times for interpolation if required
                     if (
@@ -1873,21 +1870,14 @@ class Heterodyne:
                             )
 
                         idxstep = int(data.sample_rate.value * self.interpolationstep)
-                        ntimes = int(np.ceil(data.size / idxstep)) + 1
-                        if not self.usetempo2:
-                            gpstimesint = lalpulsar.CreateTimestampVector(ntimes)
-                            for i, time in enumerate(data.times.value[::idxstep]):
-                                gpstimesint.data[i] = lal.LIGOTimeGPS(time)
-
-                            # include final time value
-                            gpstimesint.data[-1] = lal.LIGOTimeGPS(data.times.value[-1])
-
                         timesint = np.append(
                             data.times.value[::idxstep], [data.times.value[-1]]
                         )
 
-                        # set MJD times if using TEMPO2
-                        if self.usetempo2:
+                        if not self.usetempo2:
+                            gpstimesint = times_to_gps_vector(timesint)
+                        else:
+                            # set MJD times if using TEMPO2
                             gpstimesint = Time(timesint, format="gps", scale="utc").mjd
 
                     # loop over pulsars
