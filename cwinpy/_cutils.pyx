@@ -74,18 +74,39 @@ def find_change_point(subdata, minlength):
     for the data being described by any two independent zero mean Gaussian
     distributions compared to being described by only a single zero mean
     Gaussian.
+
+    Parameters
+    ----------
+    subdata: array_like
+        A complex array containing a chunk of data.
+    minlength: int, float
+        The minimum length of a chunk.
+
+    Returns
+    -------
+    tuple:
+        A tuple containing the log evidence ratio (Bayes factor), the index of
+        the change point (the best split point), and the number of candidate
+        split points tested.
     """
 
     cdef Py_ssize_t dlen = len(subdata)
+    # Cannot split into two chunks of at least `minlength` samples each
+    # (checking `minlength > dlen` first also safely handles `minlength = np.inf`)
     if minlength > dlen or dlen < 2 * (<Py_ssize_t>minlength):
         return (-INFINITY, 0, 1)
 
     cdef Py_ssize_t minlen = <Py_ssize_t>minlength
+    # Number of candidate split positions: split in [minlen, dlen - minlen]
     cdef Py_ssize_t lsum = dlen - 2 * minlen + 1
     cdef const complex128_t[::1] arr = np.ascontiguousarray(
         subdata, dtype=np.complex128
     )
 
+    # Allocate a single contiguous scratch buffer for:
+    # - fsum (length dlen + 1): forward prefix sums of |subdata|^2
+    # - bsum (length dlen + 1): backward suffix sums of |subdata|^2
+    # - logdouble (length lsum): unnormalised log-evidence for each candidate split
     cdef double *buf = <double *>malloc((2 * (dlen + 1) + lsum) * sizeof(double))
     if buf == NULL:
         raise MemoryError("Failed to allocate scratch buffer in find_change_point")
@@ -105,6 +126,9 @@ def find_change_point(subdata, minlength):
 
     try:
         with nogil:
+            # Build forward prefix sums: fsum[s] = sum_{k=0}^{s-1} |arr[k]|^2,
+            # and record the first and last non-zero sample indices so we can
+            # detect all-zero left/right sub-chunks in O(1) inside the loop.
             fsum[0] = 0.0
             for k in range(dlen):
                 re = arr[k].real
@@ -116,8 +140,13 @@ def find_change_point(subdata, minlength):
                 fsum[k + 1] = fsum[k] + (re * re + im * im)
 
             if last_nz == -1:
+                # Entire chunk is zero -> no valid split
                 logratio = -INFINITY
             else:
+                # Build backward suffix sums: bsum[s] = sum_{k=s}^{dlen-1} |arr[k]|^2.
+                # Summing backwards avoids catastrophic cancellation that can occur
+                # with incremental subtraction (sumbackwards -= |arr[k]|^2) after
+                # large glitches.
                 bsum[dlen] = 0.0
                 for k in range(dlen - 1, -1, -1):
                     re = arr[k].real
@@ -126,9 +155,23 @@ def find_change_point(subdata, minlength):
 
                 datasum = fsum[dlen]
 
+                # Evaluate the two-chunk marginal log-evidence at each candidate
+                # split index `split = minlen + i` (splitting into lengths
+                # df = split and db = dlen - split, with df + db = dlen).
+                #
+                # A single Student's-t chunk of length N and squared sum S has
+                # marginal log-evidence:
+                #    log Z(N, S) = -ln(2) - N*ln(pi) + ln((N - 1)!) - N*ln(S)
+                #
+                # For a split into (df, sf) and (db, sb):
+                #    log Z_2 = log Z(df, sf) + log Z(db, sb)
+                #            = -2*ln(2) - dlen*ln(pi) + val_i
+                # where the split-dependent core `val_i` omits the split-invariant
+                # offset (-2*ln(2) - dlen*ln(pi)).
                 for i in range(lsum):
                     split = minlen + i
                     if split <= first_nz or split > last_nz:
+                        # Either subdata[:split] or subdata[split:] is all zeros
                         logdouble[i] = -INFINITY
                     else:
                         sf = fsum[split]
@@ -152,9 +195,17 @@ def find_change_point(subdata, minlength):
                 if best_val == -INFINITY:
                     logratio = -INFINITY
                 else:
+                    # Sum the compound two-chunk evidence across all splits via
+                    # log-sum-exp centred on `best_val` to prevent overflow/underflow:
+                    #     logtot = -2*ln(2) - dlen*ln(pi) + best_val + ln(sum_exp)
                     for i in range(lsum):
                         if logdouble[i] > -INFINITY:
                             sum_exp += exp(logdouble[i] - best_val)
+
+                    # Subtract the single-chunk marginal log-evidence:
+                    #     logsingle = -ln(2) - dlen*ln(pi) + logsingle_core
+                    # Note that `-dlen*ln(pi)` cancels out analytically in
+                    # `logtot - logsingle`, leaving a single `-ln(2)` offset.
                     logsingle_core = (
                         _logfactorial_c(<double>(dlen - 1))
                         - (<double>dlen) * log(datasum)
