@@ -3,7 +3,6 @@ A selection of general utility functions.
 """
 
 import ast
-import ctypes
 import os
 import re
 import string
@@ -18,14 +17,13 @@ import lalpulsar
 import numpy as np
 from astropy import units as u
 from astropy.coordinates.sky_coordinate import SkyCoord
-from numba import jit, njit
-from numba.extending import get_cython_function_address
 from solar_system_ephemerides.ephemeris import (
     lal_ephemeris_data,
     lal_time_ephemeris_data,
 )
 from solar_system_ephemerides.paths import time_ephemeris_path
 
+from ._cutils import allzero, find_change_point, logfactorial  # noqa: F401
 from .parfile import PulsarParameters
 
 #: exit code to return when checkpointing
@@ -65,62 +63,6 @@ TEMPO2_GW_ALIASES = {
     "V1": "VIRGO",
     "VIRGO": "VIRGO",
 }
-
-# create a numba-ified version of scipy's gammaln function (see, e.g.
-# https://github.com/numba/numba/issues/3086#issuecomment-403469308)
-addr = get_cython_function_address("scipy.special.cython_special", "gammaln")
-functype = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_double, ctypes.c_int)
-gammaln_fn = functype(addr)
-
-
-@njit
-def gammaln(x):
-    return gammaln_fn(x, 0)  # 0 is for the required int!
-
-
-@jit(nopython=True)
-def logfactorial(n):
-    """
-    The natural logarithm of the factorial of an integer using the fact that
-
-    .. math::
-
-        \\ln{(n!)} = \\ln{\\left(\\Gamma (n+1)\\right)}
-
-    Parameters
-    ----------
-    n: int
-        An integer for which the natural logarithm of its factorial is
-        required.
-
-    Returns
-    -------
-    float
-    """
-
-    return gammaln(n + 1)
-
-
-@jit(nopython=True)
-def allzero(array):
-    """
-    Check if an array is all zeros. See https://stackoverflow.com/a/53474543/1862861.
-
-    Parameters
-    ----------
-    array: array_like
-        A :class:`numpy.ndarray` to check.
-
-    Returns
-    -------
-    bool:
-        True if all zero, False otherwise.
-    """
-
-    for x in array.flat:
-        if x:
-            return False
-    return True
 
 
 def gcd_array(denominators):

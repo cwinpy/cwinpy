@@ -54,7 +54,6 @@ dependencies = [
     "lalsuite >= 7.23",
     "lintegrate >= 0.2.0",
     "matplotlib >= 3.6.0",
-    "numba >= 0.60.0",
     "numpy >=1.26.4,<2.4.0 ; python_version < '3.10'",
     "numpy >=2.0.0,<2.4.0 ; python_version >= '3.10'",
     "pesummary >= 1.2.0",
