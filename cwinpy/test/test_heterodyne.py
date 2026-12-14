@@ -1370,3 +1370,112 @@ transientTau = {tau}
 
             assert np.std(phasediff) < 0.1
             assert phasediff.max() - phasediff.min() < 1.5
+
+
+def test_fast_filter_and_downsample():
+    """
+    Test that Cython SOS filtering and downsampling matches SciPy sosfilt.
+    """
+
+    from gwpy.timeseries import TimeSeries
+    from scipy.signal import butter, sosfilt, sosfilt_zi
+
+    from cwinpy.heterodyne.fastheterodyne import fast_filter_and_downsample
+
+    def _scipy_reference(data, sos, history=None, stride=0):
+        # Reference forward-backward SciPy SOS filter and boxcar downsample
+        dr = data.real.copy()
+        di = data.imag.copy()
+
+        if history is None:
+            zi_b = sosfilt_zi(sos)
+            zi_re = zi_b * dr[0]
+            zi_im = zi_b * di[0]
+        else:
+            zi_re = history[0].copy()
+            zi_im = history[1].copy()
+
+        dr, z0_re = sosfilt(sos, dr, zi=zi_re)
+        di, z0_im = sosfilt(sos, di, zi=zi_im)
+
+        dr, _ = sosfilt(sos, dr[::-1], zi=z0_re.copy())
+        di, _ = sosfilt(sos, di[::-1], zi=z0_im.copy())
+
+        filtered = dr[::-1] + 1j * di[::-1]
+        if stride > 0:
+            nsteps = len(filtered) // stride
+            means = filtered[: nsteps * stride].reshape(nsteps, stride).mean(axis=1)
+            return means, [z0_re, z0_im]
+
+        return filtered, [z0_re, z0_im]
+
+    rng = np.random.default_rng(12345)
+    fs = 256.0
+    sos = butter(9, 0.5, fs=fs, btype="low", output="sos")
+    zi_base = sosfilt_zi(sos)
+
+    # Use stride > 1024 and a non-multiple length to test remainder samples
+    stride = 2048
+    n1 = 3 * stride + 137
+    t1 = np.arange(n1) / fs
+
+    # Generate complex signal with in-band tone and broadband noise
+    raw1 = np.exp(1j * 2.0 * np.pi * 0.1 * t1) + 0.5 * (
+        rng.normal(size=n1) + 1j * rng.normal(size=n1)
+    )
+
+    # Check in-place full-rate filtering on a GWPy TimeSeries
+    ref_full, ref_hist1 = _scipy_reference(raw1, sos, stride=0)
+    ts_full = TimeSeries(raw1.copy(), sample_rate=fs)
+    out_none, cy_hist1 = fast_filter_and_downsample(
+        ts_full, sos, zi_base=zi_base, stride=0
+    )
+    assert out_none is None
+    np.testing.assert_allclose(ts_full.value, ref_full, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(cy_hist1, ref_hist1, rtol=1e-12, atol=1e-12)
+
+    # Check fused filtering and downsampling with non-multiple length
+    ref_means1, _ = _scipy_reference(raw1, sos, stride=stride)
+    ts_ds1 = TimeSeries(raw1.copy(), sample_rate=fs)
+    cy_means1, cy_hist_ds1 = fast_filter_and_downsample(
+        ts_ds1, sos, zi_base=zi_base, stride=stride
+    )
+    np.testing.assert_allclose(cy_means1, ref_means1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(cy_hist_ds1, ref_hist1, rtol=1e-12, atol=1e-12)
+
+    # Check resumed filtering on a second chunk using saved history array
+    n2 = 2 * stride + 53
+    t2 = (n1 + np.arange(n2)) / fs
+    raw2 = np.exp(1j * 2.0 * np.pi * 0.1 * t2) + 0.5 * (
+        rng.normal(size=n2) + 1j * rng.normal(size=n2)
+    )
+    saved_history = np.array(cy_hist_ds1)
+
+    ref_means2, ref_hist2 = _scipy_reference(
+        raw2, sos, history=saved_history, stride=stride
+    )
+    cy_means2, cy_hist2 = fast_filter_and_downsample(
+        raw2.copy(), sos, history=saved_history, stride=stride
+    )
+    np.testing.assert_allclose(cy_means2, ref_means2, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(cy_hist2, ref_hist2, rtol=1e-12, atol=1e-12)
+
+    # Check in-place writeback when given a non-contiguous array slice
+    strided_buf = np.empty(2 * 500, dtype=np.complex128)
+    strided_buf[::2] = raw1[:500]
+    ref_slice, _ = _scipy_reference(raw1[:500], sos, stride=0)
+    fast_filter_and_downsample(strided_buf[::2], sos, zi_base=zi_base, stride=0)
+    np.testing.assert_allclose(strided_buf[::2], ref_slice, rtol=1e-12, atol=1e-12)
+
+    # Check edge cases where input is shorter than stride or empty
+    short_means, short_hist = fast_filter_and_downsample(
+        raw1[:100].copy(), sos, zi_base=zi_base, stride=stride
+    )
+    assert len(short_means) == 0
+    assert np.shape(short_hist) == (2, sos.shape[0], 2)
+
+    empty_means, empty_hist = fast_filter_and_downsample(
+        np.empty(0, dtype=np.complex128), sos, history=saved_history, stride=stride
+    )
+    assert len(empty_means) == 0
+    np.testing.assert_allclose(empty_hist, saved_history)
