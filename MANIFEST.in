@@ -1,10 +1,9 @@
 include LICENSE README.md
-include cwinpy/_version.py
-include cwinpy/heterodyne/*.c
-recursive-include cwinpy/test/data *
-include cwinpy/pkg_data/S5/hw_inj/*.par
-include cwinpy/pkg_data/S6/hw_inj/*.par
-include cwinpy/pkg_data/O1/hw_inj/*.par
-include cwinpy/pkg_data/O2/hw_inj/*.par
-include cwinpy/pkg_data/O3/hw_inj/*.par
-include cwinpy/pkg_data/o4/hw_inj/*.par
+recursive-include src/cwinpy *.pyx
+recursive-include src/cwinpy/test/data *
+include src/cwinpy/pkg_data/S5/hw_inj/*.par
+include src/cwinpy/pkg_data/S6/hw_inj/*.par
+include src/cwinpy/pkg_data/O1/hw_inj/*.par
+include src/cwinpy/pkg_data/O2/hw_inj/*.par
+include src/cwinpy/pkg_data/O3/hw_inj/*.par
+include src/cwinpy/pkg_data/o4/hw_inj/*.par

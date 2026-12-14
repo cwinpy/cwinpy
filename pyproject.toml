@@ -123,6 +123,7 @@ cwinpy_generate_summary_pages = "cwinpy.pe.summary:generate_summary_pages_cli"
 include-package-data = true
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = [
     "cwinpy*",
 ]
@@ -154,3 +155,6 @@ pip = ">=23.0.1"
 [tool.pixi.environments]
 default = { features = ["dev", "test"], solve-group = "default" }
 docs = { features = ["docs"], solve-group = "default" }
+
+[tool.pytest.ini_options]
+testpaths = ["src/cwinpy/test"]
