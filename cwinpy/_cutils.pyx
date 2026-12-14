@@ -1,9 +1,29 @@
 from libc.math cimport INFINITY, M_LN2, exp, lgamma, log
+from libc.stdint cimport int32_t, int64_t, uint32_t, uintptr_t
 from libc.stdlib cimport free, malloc
 
+
+cdef extern from "<math.h>" nogil:
+    double floor(double x)
+    long long llround(double x)
+    long double floorl(long double x)
+    long long llroundl(long double x)
+
+import lal
+import lalpulsar
 import numpy as np
 
 ctypedef double complex complex128_t
+
+# Mirror LAL C layout for LIGOTimeGPS and LIGOTimeGPSVector
+cdef struct _LIGOTimeGPS:
+    int32_t gpsSeconds
+    int32_t gpsNanoSeconds
+
+
+cdef struct _LIGOTimeGPSVector:
+    uint32_t length
+    _LIGOTimeGPS *data
 
 
 cdef inline double _logfactorial_c(double n) noexcept nogil:
@@ -53,7 +73,7 @@ def allzero(array):
         return True
 
     if arr.flags.c_contiguous or arr.flags.f_contiguous:
-        flat = arr.reshape(-1, order="K")
+        flat = arr.ravel(order="K")
         if flat.dtype == np.complex128:
             return bool(_allzero_f64(flat.view(np.float64)))
         elif flat.dtype == np.float64:
@@ -215,3 +235,175 @@ def find_change_point(subdata, minlength):
         free(buf)
 
     return (logratio, best_i + minlen, lsum)
+
+
+cdef void _fill_gps_f64(
+    const double[::1] times,
+    _LIGOTimeGPS *out,
+) noexcept nogil:
+    cdef Py_ssize_t i
+    cdef Py_ssize_t n = times.shape[0]
+    cdef double t, sec_d
+    cdef int64_t sec, ns
+
+    # Split each float64 GPS time into integer seconds and rounded nanoseconds
+    for i in range(n):
+        t = times[i]
+        sec_d = floor(t)
+        sec = <int64_t>sec_d
+        ns = <int64_t>llround((t - sec_d) * 1e9)
+        if ns >= 1000000000:
+            sec += 1
+            ns -= 1000000000
+        elif ns < 0:
+            sec -= 1
+            ns += 1000000000
+        out[i].gpsSeconds = <int32_t>sec
+        out[i].gpsNanoSeconds = <int32_t>ns
+
+
+cdef void _fill_gps_ld(
+    const long double[::1] times,
+    _LIGOTimeGPS *out,
+) noexcept nogil:
+    cdef Py_ssize_t i
+    cdef Py_ssize_t n = times.shape[0]
+    cdef long double t, sec_ld
+    cdef long double ns_scale = <long double>1000000000
+    cdef int64_t sec, ns
+
+    # Use long double math functions to preserve sub-100ns precision
+    for i in range(n):
+        t = times[i]
+        sec_ld = floorl(t)
+        sec = <int64_t>sec_ld
+        ns = <int64_t>llroundl((t - sec_ld) * ns_scale)
+        if ns >= 1000000000:
+            sec += 1
+            ns -= 1000000000
+        elif ns < 0:
+            sec -= 1
+            ns += 1000000000
+        out[i].gpsSeconds = <int32_t>sec
+        out[i].gpsNanoSeconds = <int32_t>ns
+
+
+def times_to_gps_vector(times):
+    """
+    Create and populate a lalpulsar.LIGOTimeGPSVector from an array of GPS
+    times.
+    """
+
+    # Ensure a contiguous 1D input array
+    arr = np.ascontiguousarray(times)
+    if arr.ndim != 1:
+        arr = np.ascontiguousarray(arr.ravel())
+
+    cdef Py_ssize_t n = arr.shape[0]
+    gpstimes = lalpulsar.CreateTimestampVector(n)
+    if n == 0:
+        return gpstimes
+
+    # Set a sentinel at index 0 via SWIG to verify the raw C struct pointer
+    cdef int32_t s_sec = 123456789
+    cdef int32_t s_ns = 987654321
+    gpstimes.data[0] = lal.LIGOTimeGPS(s_sec, s_ns)
+
+    cdef uintptr_t ptr_val = 0
+    cdef _LIGOTimeGPSVector *vec = NULL
+    cdef bint direct_ok = False
+
+    # Validate length and sentinel through the SWIG pointer
+    if hasattr(gpstimes, "this"):
+        ptr_val = <uintptr_t>int(gpstimes.this)
+        vec = <_LIGOTimeGPSVector *>ptr_val
+        if (
+            vec != NULL
+            and vec.length == <uint32_t>n
+            and vec.data != NULL
+            and vec.data[0].gpsSeconds == s_sec
+            and vec.data[0].gpsNanoSeconds == s_ns
+        ):
+            direct_ok = True
+
+    # Populate the underlying C array directly without per-sample SWIG calls
+    if direct_ok:
+        if arr.dtype == np.float64:
+            _fill_gps_f64(arr, vec.data)
+        elif arr.dtype == np.longdouble:
+            _fill_gps_ld(arr, vec.data)
+        else:
+            _fill_gps_f64(
+                np.ascontiguousarray(arr, dtype=np.float64), vec.data
+            )
+        return gpstimes
+
+    # Fallback to SWIG assignment if the struct layout ever differs
+    cdef Py_ssize_t i
+    for i in range(n):
+        t = arr[i]
+        sec = int(np.floor(t))
+        ns = int(round(float(t - sec) * 1e9))
+        if ns >= 1000000000:
+            sec += 1
+            ns -= 1000000000
+        gpstimes.data[i] = lal.LIGOTimeGPS(sec, ns)
+
+    return gpstimes
+
+
+def gps_vector_to_times(gpstimes):
+    """
+    Convert a lalpulsar.LIGOTimeGPSVector into a longdouble NumPy array.
+    """
+
+    cdef Py_ssize_t n = len(gpstimes.data)
+    out = np.empty(n, dtype=np.longdouble)
+    if n == 0:
+        return out
+
+    # Read endpoints via SWIG to validate the raw C struct pointer
+    first = gpstimes.data[0]
+    last = gpstimes.data[n - 1]
+    cdef int32_t f_sec = first.gpsSeconds
+    cdef int32_t f_ns = first.gpsNanoSeconds
+    cdef int32_t l_sec = last.gpsSeconds
+    cdef int32_t l_ns = last.gpsNanoSeconds
+
+    cdef uintptr_t ptr_val = 0
+    cdef _LIGOTimeGPSVector *vec = NULL
+    cdef bint direct_ok = False
+
+    if hasattr(gpstimes, "this"):
+        ptr_val = <uintptr_t>int(gpstimes.this)
+        vec = <_LIGOTimeGPSVector *>ptr_val
+        if (
+            vec != NULL
+            and vec.length == <uint32_t>n
+            and vec.data != NULL
+            and vec.data[0].gpsSeconds == f_sec
+            and vec.data[0].gpsNanoSeconds == f_ns
+            and vec.data[n - 1].gpsSeconds == l_sec
+            and vec.data[n - 1].gpsNanoSeconds == l_ns
+        ):
+            direct_ok = True
+
+    cdef long double[::1] out_view = out
+    cdef Py_ssize_t i
+    cdef long double inv_ns = (<long double>1) / (<long double>1000000000)
+
+    # Copy timestamps out of the C buffer without per-element SWIG calls
+    if direct_ok:
+        with nogil:
+            for i in range(n):
+                out_view[i] = (
+                    (<long double>vec.data[i].gpsSeconds)
+                    + (<long double>vec.data[i].gpsNanoSeconds) * inv_ns
+                )
+        return out
+
+    for i in range(n):
+        elem = gpstimes.data[i]
+        out[i] = elem.gpsSeconds + 1e-9 * elem.gpsNanoSeconds
+
+    return out

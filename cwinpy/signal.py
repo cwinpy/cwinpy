@@ -13,8 +13,10 @@ from .utils import (
     MuteStream,
     check_for_tempo2,
     get_psr_name,
+    gps_vector_to_times,
     initialise_ephemeris,
     is_par_file,
+    times_to_gps_vector,
 )
 
 LALPULSAR_OLD_PEPOCH = Version(lalpulsar.__version__) <= Version("7.1.0")
@@ -346,11 +348,7 @@ class HeterodynedCWSimulator(object):
             return
         elif isinstance(times, lalpulsar.LIGOTimeGPSVector):
             self.__gpstimes = times
-            self.__times = np.zeros(len(times.data), dtype=np.float128)
-            for i in range(len(times.data)):
-                self.__times[i] = (
-                    times.data[i].gpsSeconds + 1e-9 * times.data[i].gpsNanoSeconds
-                )
+            self.__times = gps_vector_to_times(times)
             return
         elif isinstance(times, (int, float, np.float128, list, tuple, np.ndarray)):
             self.__times = np.atleast_1d(np.array(times, dtype=np.float128))
@@ -359,11 +357,7 @@ class HeterodynedCWSimulator(object):
         else:
             raise TypeError("Unknown data type for times")
 
-        self.__gpstimes = lalpulsar.CreateTimestampVector(len(self.__times))
-        for i, time in enumerate(self.__times):
-            seconds = int(np.floor(time))
-            nanoseconds = int((time - seconds) * 1e9)
-            self.__gpstimes.data[i] = lal.LIGOTimeGPS(seconds, nanoseconds)
+        self.__gpstimes = times_to_gps_vector(self.__times)
 
     @property
     def ephem(self):
