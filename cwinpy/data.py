@@ -17,7 +17,6 @@ from gwpy.plot.colors import GW_OBSERVATORY_COLORS
 from gwpy.segments import SegmentList
 from gwpy.timeseries import TimeSeries, TimeSeriesBase
 from gwpy.types import Series
-from numba import jit
 from scipy.ndimage import median_filter
 from scipy.stats import hmean
 
@@ -34,7 +33,7 @@ else:
 import cwinpy
 
 from .parfile import PulsarParameters
-from .utils import allzero, gcd_array, get_psr_name, is_par_file, logfactorial
+from .utils import allzero, find_change_point, gcd_array, get_psr_name, is_par_file
 
 if GWPY_4:
 
@@ -1259,6 +1258,11 @@ class HeterodynedData(TimeSeriesBase):
             # combine Heterodyne arguments if given
             self.heterodyne_arguments = other.heterodyne_arguments
 
+        # clear caches
+        self._masked_data = None
+        self._clear_var_cache()
+        self._clear_chunk_cache()
+
     def is_compatible(self, other):
         """
         Check if another class:`~cwinpy.data.HeterodynedData` object is
@@ -1363,9 +1367,18 @@ class HeterodynedData(TimeSeriesBase):
         """
 
         if self.outlier_mask is not None:
-            return self.value[self.outlier_mask]
-        else:
-            return self.value
+            if getattr(self, "_masked_data", None) is None:
+                # cache masked data
+                self._masked_data = self.value[self.outlier_mask]
+
+            return self._masked_data
+
+        return self.value
+
+    def __setitem__(self, key, value):
+        # clear masked data cache if values change
+        self._masked_data = None
+        super().__setitem__(key, value)
 
     @property
     def times(self):
@@ -1537,6 +1550,13 @@ class HeterodynedData(TimeSeriesBase):
 
         return self.data - self.running_median.value
 
+    def _clear_var_cache(self, mask_only: bool = False):
+        if not mask_only:
+            self._stds = None
+
+        self._masked_vars = None
+        self._masked_stds = None
+
     @property
     def vars(self):
         """
@@ -1544,10 +1564,17 @@ class HeterodynedData(TimeSeriesBase):
         """
 
         try:
+            if self._vars is None:
+                return None
+
             if self.outlier_mask is None:
                 return self._vars
-            else:
-                return self._vars[self.outlier_mask]
+
+            if getattr(self, "_masked_vars", None) is None:
+                # cache the masked variances
+                self._masked_vars = self._vars[self.outlier_mask]
+
+            return self._masked_vars
         except (AttributeError, TypeError):
             return None
 
@@ -1580,6 +1607,8 @@ class HeterodynedData(TimeSeriesBase):
         else:
             self._vars = None
 
+        self._clear_var_cache()
+
     @property
     def stds(self):
         """
@@ -1589,8 +1618,18 @@ class HeterodynedData(TimeSeriesBase):
         try:
             if self._vars is None:
                 return None
-            else:
-                return np.sqrt(self.vars)
+
+            if getattr(self, "_stds", None) is None:
+                # cache the standard deviations
+                self._stds = np.sqrt(self._vars)
+
+            if self.outlier_mask is None:
+                return self._stds
+
+            if getattr(self, "_masked_stds", None) is None:
+                self._masked_stds = self._stds[self.outlier_mask]
+
+            return self._masked_stds
         except AttributeError:
             return None
 
@@ -1733,6 +1772,9 @@ class HeterodynedData(TimeSeriesBase):
         # add injection to data
         if inject:
             self += inj_data
+
+            # clear masked cache
+            self._masked_data = None
 
             # (re)compute the running median
             _ = self.compute_running_median(N=self.window)
@@ -2232,6 +2274,9 @@ class HeterodynedData(TimeSeriesBase):
 
         self += noise
 
+        # clear masked data cache
+        self._masked_data = None
+
         # (re)compute the running median
         _ = self.compute_running_median(N=self.window)
 
@@ -2284,6 +2329,7 @@ class HeterodynedData(TimeSeriesBase):
 
         # chop up the data (except if minlength is greater than the data length)
         self._change_point_indices_and_ratios = []
+        self._clear_chunk_cache()
 
         if kwargs.get("threshold", None) is not None:
             self.bbthreshold = kwargs.get("threshold")
@@ -2329,6 +2375,7 @@ class HeterodynedData(TimeSeriesBase):
                     cppos += clength
 
                 self._change_point_indices_and_ratios += insertcps
+                self._clear_chunk_cache()
                 self._change_point_indices_and_ratios = sorted(
                     self._change_point_indices_and_ratios
                 )
@@ -2412,16 +2459,27 @@ class HeterodynedData(TimeSeriesBase):
 
         self._bbmaxlength = maxlength
 
+    def _clear_chunk_cache(self):
+        self._change_point_indices = None
+        self._chunk_lengths = None
+
     @property
     def change_point_indices(self):
         """
         Return a list of indices of statistical change points in the data.
         """
 
-        if len(self._change_point_indices_and_ratios) == 0:
-            return [0]
-        else:
-            return [0] + [cps[0] for cps in self._change_point_indices_and_ratios]
+        if getattr(self, "_change_point_indices", None) is None:
+            # cache change points
+            if len(self._change_point_indices_and_ratios) == 0:
+                self._change_point_indices = np.array([0], dtype=int)
+            else:
+                self._change_point_indices = np.array(
+                    [0] + [cps[0] for cps in self._change_point_indices_and_ratios],
+                    dtype=int,
+                )
+
+        return self._change_point_indices
 
     @property
     def change_point_ratios(self):
@@ -2442,10 +2500,15 @@ class HeterodynedData(TimeSeriesBase):
         split.
         """
 
-        if len(self._change_point_indices_and_ratios) == 0:
-            return [len(self)]
-        else:
-            return np.diff(np.concatenate((self.change_point_indices, [len(self)])))
+        if getattr(self, "_chunk_lengths", None) is None:
+            if len(self._change_point_indices_and_ratios) == 0:
+                self._chunk_lengths = np.array([len(self)], dtype=int)
+            else:
+                self._chunk_lengths = np.diff(
+                    np.append(self.change_point_indices, len(self))
+                )
+
+        return self._chunk_lengths
 
     @property
     def num_chunks(self):
@@ -2453,14 +2516,11 @@ class HeterodynedData(TimeSeriesBase):
         The number of chunks into which the data has been split.
         """
 
-        if len(self.change_point_indices) == 0:
-            return 1
-        else:
-            return len(self.change_point_indices)
+        return 1 + len(self._change_point_indices_and_ratios)
 
     def _chop_data(self, data, startidx=0):
         # find change point (don't split if data is zero)
-        if allzero(self.subtract_running_median()):
+        if allzero(data):
             lratio, cpidx, ntrials = (-np.inf, 0, 1)
         else:
             lratio, cpidx, ntrials = self._find_change_point(data, self.bbminlength)
@@ -2488,92 +2548,7 @@ class HeterodynedData(TimeSeriesBase):
             self._chop_data(chunk1, startidx=startidx)
             self._chop_data(chunk2, startidx=(cpidx + startidx))
 
-    @staticmethod
-    @jit(nopython=True)
-    def _find_change_point(subdata, minlength):
-        """
-        Find the change point in the data, i.e., the "most likely" point at
-        which the data could be split to be described by two independent
-        zero mean Gaussian distributions. This also finds the evidence ratio
-        for the data being described by any two independent zero mean Gaussian
-        distributions compared to being described by only a single zero mean
-        Gaussian.
-
-        Parameters
-        ----------
-        subdata: array_like
-            A complex array containing a chunk of data.
-        minlength: int
-            The minimum length of a chunk.
-
-        Returns
-        -------
-        tuple:
-            A tuple containing the maximum log Bayes factor, the index of the
-            change point (i.e. the "best" point at which to split the data into
-            two independent Gaussian distributions), and the number of
-            denominator sub-hypotheses.
-        """
-
-        if len(subdata) < 2 * minlength:
-            return (-np.inf, 0, 1)
-
-        dlen = len(subdata)
-        datasum = (np.abs(subdata) ** 2).sum()
-
-        # calculate the evidence that the data is drawn from a zero mean
-        # Gaussian with a single unknown standard deviation
-        logsingle = (
-            -lal.LN2 - dlen * lal.LNPI + logfactorial(dlen - 1) - dlen * np.log(datasum)
-        )
-
-        lsum = dlen - 2 * minlength + 1
-        logtot = -np.inf
-
-        logdouble = np.zeros(lsum)
-
-        sumforwards = (np.abs(subdata[:minlength]) ** 2).sum()
-        sumbackwards = (np.abs(subdata[minlength:]) ** 2).sum()
-
-        # go through each possible splitting of the data in two
-        for i in range(lsum):
-            if allzero(subdata[: minlength + i]) or allzero(subdata[minlength + i :]):
-                # do this to avoid warnings about np.log(0.0)
-                logdouble[i] = -np.inf
-            else:
-                dlenf = minlength + i
-                dlenb = dlen - (minlength + i)
-
-                logf = (
-                    -lal.LN2
-                    - dlenf * lal.LNPI
-                    + logfactorial(dlenf - 1)
-                    - dlenf * np.log(sumforwards)
-                )
-                logb = (
-                    -lal.LN2
-                    - dlenb * lal.LNPI
-                    + logfactorial(dlenb - 1)
-                    - dlenb * np.log(sumbackwards)
-                )
-
-                # evidence for that split
-                logdouble[i] = logf + logb
-
-            adval = np.abs(subdata[minlength + i]) ** 2
-            sumforwards += adval
-            sumbackwards -= adval
-
-            # evidence for *any* split
-            logtot = np.logaddexp(logtot, logdouble[i])
-
-        # change point (maximum of the split evidences)
-        cp = logdouble.argmax() + minlength
-
-        # ratio of any change point compared to no splits
-        logratio = logtot - logsingle
-
-        return (logratio, cp, lsum)
+    _find_change_point = staticmethod(find_change_point)
 
     def find_outliers(self, thresh=3.5):
         """
@@ -2604,7 +2579,7 @@ class HeterodynedData(TimeSeriesBase):
         modzscore = []
 
         # reset mask to show all points
-        self._outlier_mask = None
+        self.outlier_mask = None
 
         for points in [self.data.real, self.data.imag]:
             median = np.median(points)
@@ -2685,6 +2660,10 @@ class HeterodynedData(TimeSeriesBase):
     @outlier_mask.setter
     def outlier_mask(self, mask):
         self._outlier_mask = None  # reset mask
+        self._masked_len = None
+        self._masked_data = None
+        self._clear_var_cache(mask_only=True)
+        self._clear_chunk_cache()
 
         if mask is None:
             return
@@ -2705,6 +2684,9 @@ class HeterodynedData(TimeSeriesBase):
             self._outlier_mask = None
         else:
             self._outlier_mask = zidx
+
+            # store length of masked data
+            self._masked_len = int(np.count_nonzero(zidx))
 
     @property
     def outlier_thresh(self):
@@ -3964,7 +3946,10 @@ class HeterodynedData(TimeSeriesBase):
         return out
 
     def __len__(self):
-        return len(self.data)
+        if self.outlier_mask is not None:
+            return self._masked_len
+
+        return self.shape[0]
 
 
 class PSDwrapper(object):

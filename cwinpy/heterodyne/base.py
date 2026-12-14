@@ -39,8 +39,9 @@ from ..utils import (
     get_psr_name,
     initialise_ephemeris,
     is_par_file,
+    times_to_gps_vector,
 )
-from .fastheterodyne import fast_heterodyne
+from .fastheterodyne import fast_filter_and_downsample, fast_heterodyne
 
 GWOSC_DEFAULT_HOST = "datafind.gwosc.org"
 
@@ -1614,9 +1615,7 @@ class Heterodyne:
                         self._timecorr[unit] = tdat
 
                     # convert times to GPS time vector
-                    gpstimes = lalpulsar.CreateTimestampVector(thishet.size)
-                    for i, time in enumerate(thishet.times.value):
-                        gpstimes.data[i] = lal.LIGOTimeGPS(time)
+                    gpstimes = times_to_gps_vector(thishet.times.value)
 
                     if thishet.include_ssb:
                         ephem = origparams["EPHEM"]
@@ -1859,9 +1858,7 @@ class Heterodyne:
 
                     # convert times to GPS time vector
                     if not self.usetempo2:
-                        gpstimes = lalpulsar.CreateTimestampVector(data.size)
-                        for i, time in enumerate(data.times.value):
-                            gpstimes.data[i] = lal.LIGOTimeGPS(time)
+                        gpstimes = times_to_gps_vector(data.times.value)
 
                     # get times for interpolation if required
                     if (
@@ -1873,21 +1870,14 @@ class Heterodyne:
                             )
 
                         idxstep = int(data.sample_rate.value * self.interpolationstep)
-                        ntimes = int(np.ceil(data.size / idxstep)) + 1
-                        if not self.usetempo2:
-                            gpstimesint = lalpulsar.CreateTimestampVector(ntimes)
-                            for i, time in enumerate(data.times.value[::idxstep]):
-                                gpstimesint.data[i] = lal.LIGOTimeGPS(time)
-
-                            # include final time value
-                            gpstimesint.data[-1] = lal.LIGOTimeGPS(data.times.value[-1])
-
                         timesint = np.append(
                             data.times.value[::idxstep], [data.times.value[-1]]
                         )
 
-                        # set MJD times if using TEMPO2
-                        if self.usetempo2:
+                        if not self.usetempo2:
+                            gpstimesint = times_to_gps_vector(timesint)
+                        else:
+                            # set MJD times if using TEMPO2
                             gpstimesint = Time(timesint, format="gps", scale="utc").mjd
 
                     # loop over pulsars
@@ -2104,19 +2094,23 @@ class Heterodyne:
                         # heterodyne data
                         datahet = fast_heterodyne(data, hetphase)
 
-                        # filter data
-                        self._filter_data(pulsar, datahet)
-
-                        # downsample data
+                        # filter data and downsample
                         stridesamp = int(
                             (1 / self.resamplerate) * datahet.sample_rate.value
                         )
-                        nsteps = int(datahet.size // stridesamp)
-                        means = (
-                            datahet.value[: nsteps * stridesamp]
-                            .reshape(nsteps, stridesamp)
-                            .mean(axis=1)
-                        )
+
+                        if self.filterknee is not None:
+                            means = self._filter_data(
+                                pulsar, datahet, stride=stridesamp
+                            )
+                        else:
+                            nsteps = int(datahet.size // stridesamp)
+                            means = (
+                                datahet.value[: nsteps * stridesamp]
+                                .reshape(nsteps, stridesamp)
+                                .mean(axis=1)
+                            )
+
                         datadown = TimeSeries(means)
                         datadown.__array_finalize__(datahet)
                         datadown.sample_rate = self.resamplerate
@@ -2391,26 +2385,32 @@ class Heterodyne:
             The filter order.
         """
 
-        from scipy.signal import butter
+        from scipy.signal import butter, sosfilt_zi
 
         if not hasattr(self, "_filters"):
             self._filters = {}
         else:
             return
 
-        self._filter_history = {}
+        # preserve any history already loaded when resuming
+        if not hasattr(self, "_filter_history"):
+            self._filter_history = {}
+
+        # create SOS filter and step-response state once for all pulsars
+        sos = np.ascontiguousarray(
+            butter(n, filterknee, fs=samplerate, btype="low", output="sos"),
+            dtype=np.float64,
+        )
+        self._filter_zi = np.ascontiguousarray(sosfilt_zi(sos), dtype=np.float64)
 
         for pulsar in self.pulsars:
-            self._filter_history[pulsar] = None
+            self._filter_history.setdefault(pulsar, None)
+            self._filters[pulsar] = [sos, sos]
 
-            # create filters in sos format for numerical stability
-            filterRe = butter(n, filterknee, fs=samplerate, btype="low", output="sos")
-            filterIm = butter(n, filterknee, fs=samplerate, btype="low", output="sos")
-            self._filters[pulsar] = [filterRe, filterIm]
-
-    def _filter_data(self, pulsar, data):
+    def _filter_data(self, pulsar, data, stride=0):
         """
-        Apply the low pass filters to the data for a particular pulsar.
+        Apply the low pass filters to the data for a particular pulsar,
+        optionally downsampling by ``stride`` during the backward pass.
 
         Parameters
         ----------
@@ -2418,40 +2418,24 @@ class Heterodyne:
             The name of the pulsar who's data is being filtered.
         data: array_like
             The array of complex heterodyned data to be filtered.
+        stride: int, optional
+            Downsampling stride in samples. Defaults to 0 (in-place filtering
+            with no downsampling).
         """
-
-        from scipy.signal import sosfilt, sosfilt_zi
 
         if pulsar not in self._filters:
             raise KeyError("No filter set for pulsar '{}'".format(pulsar))
 
-        dr = lal.CreateREAL8Vector(len(data))
-        dr.data = data.value.real
-        di = lal.CreateREAL8Vector(len(data))
-        di.data = data.value.imag
+        means, history = fast_filter_and_downsample(
+            data,
+            self._filters[pulsar][0],
+            history=self._filter_history[pulsar],
+            zi_base=getattr(self, "_filter_zi", None),
+            stride=stride,
+        )
+        self._filter_history[pulsar] = history
 
-        # set initial state
-        if self._filter_history[pulsar] is None:
-            ziRe = sosfilt_zi(self._filters[pulsar][0]) * dr.data[0]
-            ziIm = sosfilt_zi(self._filters[pulsar][1]) * di.data[0]
-        else:
-            ziRe = self._filter_history[pulsar][0]
-            ziIm = self._filter_history[pulsar][1]
-
-        # run filter fowards
-        dr.data, z0Re = sosfilt(self._filters[pulsar][0], dr.data, zi=ziRe)
-        di.data, z0Im = sosfilt(self._filters[pulsar][1], di.data, zi=ziIm)
-
-        # set history
-        self._filter_history[pulsar] = [z0Re, z0Im]
-
-        # run filter backwards
-        dr.data, _ = sosfilt(self._filters[pulsar][0], dr.data[::-1], zi=z0Re)
-        di.data, _ = sosfilt(self._filters[pulsar][1], di.data[::-1], zi=z0Im)
-
-        # flip the data back to the correct way around
-        data.value.real = dr.data[::-1]
-        data.value.imag = di.data[::-1]
+        return means
 
     @property
     def includessb(self):
