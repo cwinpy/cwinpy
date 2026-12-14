@@ -73,7 +73,7 @@ def allzero(array):
         return True
 
     if arr.flags.c_contiguous or arr.flags.f_contiguous:
-        flat = arr.reshape(-1, order="K")
+        flat = arr.ravel(order="K")
         if flat.dtype == np.complex128:
             return bool(_allzero_f64(flat.view(np.float64)))
         elif flat.dtype == np.float64:
