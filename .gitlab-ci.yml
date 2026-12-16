@@ -71,9 +71,6 @@ python_test:
         --cov=cwinpy
         --cov-report=xml:coverage.xml
         --junit-xml=junit.xml
-        --pyargs
-        -ra
-        cwinpy.test
 
 # Add an extra job to run the tests with the minimum dependencies
 python_test_min:
