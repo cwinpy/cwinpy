@@ -1523,17 +1523,16 @@ class HeterodynedData(TimeSeriesBase):
         if N < 2 and N != 0:
             raise ValueError("The running median window must be greater than 1")
 
-        self.running_median = TimeSeriesBase(
-            np.zeros(len(self), dtype=complex), times=self.times
-        )
-
         if N > 0:
-            median_filter(
-                self.data.real, size=N, output=self._running_median.real, mode="mirror"
+            rm = median_filter(
+                np.ascontiguousarray(self.data.real), size=N, mode="mirror"
+            ) + 1j * median_filter(
+                np.ascontiguousarray(self.data.imag), size=N, mode="mirror"
             )
-            median_filter(
-                self.data.imag, size=N, output=self._running_median.imag, mode="mirror"
-            )
+        else:
+            rm = np.zeros(len(self), dtype=complex)
+
+        self.running_median = TimeSeriesBase(rm, times=self.times)
 
         return self.running_median
 

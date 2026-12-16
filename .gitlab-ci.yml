@@ -73,7 +73,7 @@ python_test:
         --junit-xml=junit.xml
         --pyargs
         -ra
-        src.cwinpy.test
+        cwinpy.test
 
 # Add an extra job to run the tests with the minimum dependencies
 python_test_min:
