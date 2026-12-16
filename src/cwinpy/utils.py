@@ -222,7 +222,7 @@ def int_to_alpha(pos, case="upper"):
 
 
 def ellipticity_to_q22(epsilon, units=False):
-    """
+    r"""
     Convert the fiducial ellipticity :math:`\\varepsilon` to the mass
     quadrupole :math:`Q_{22}` (in units of kg m\ :sup:`2`) via (see, e.g.,
     Equation A3 of [1]_):
@@ -261,7 +261,7 @@ def ellipticity_to_q22(epsilon, units=False):
 
 
 def q22_to_ellipticity(q22):
-    """
+    r"""
     Convert mass quadrupole :math:`Q_{22}` (in units of kg m\ :sup:`2`) to
     fidicual ellipticity via (see, e.g., Equation A3 of [1]_):
 
