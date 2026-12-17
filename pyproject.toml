@@ -47,7 +47,7 @@ dependencies = [
     "bilby >= 2.0.1",
     "configargparse >=1.5.3",
     "corner >= 2.2.1",
-    "dynesty,
+    "dynesty",
     "gwosc >= 0.5.4",
     "gwpy >= 2.1.2",
     "healpy >=1.17.1",
