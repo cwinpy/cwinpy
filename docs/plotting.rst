@@ -11,29 +11,28 @@ itself has various methods for plotting the posteriors:
 * :meth:`~bilby.core.result.Result.plot_single_density`
 
 However, CWInPy also provides a :class:`~cwinpy.plot.Plot` class for producing plots. This makes
-use of various plotting functions from the `PESummary <https://docs.ligo.org/lscsoft/pesummary/>`_
-package [1]_ and `corner.py <https://corner.readthedocs.io/en/latest/>`_ [2]_ and can overplot
-posterior results from multiple different detectors/samplers. A selection of example plots are
-shown below, which are selected in :class:`~cwinpy.plot.Plot` class using the ``plottype``
-argument:
+use of `Matplotlib <https://matplotlib.org/>`_, `seaborn <https://seaborn.pydata.org/>`_, and
+`corner.py <https://corner.readthedocs.io/en/latest/>`_ [1]_, together with bounded 1D and 2D
+kernel density estimators, and can overplot posterior results from multiple different
+detectors/samplers. A selection of example plots are shown below, which are selected in the
+:class:`~cwinpy.plot.Plot` class using the ``plottype`` argument:
 
 * "hist": produce a histogram of posterior samples for a single parameter (the ``kde`` option can
   be used to also overplot a kernel density estimate of the posterior);
 * "kde": produce a kernel density estimate using posterior samples for a single parameter;
 * "corner": produce what is known as a corner, or triangle, plot of posterior distributions for two
   or more parameters in this case produced with the
-  `corner.py <https://corner.readthedocs.io/en/latest/>`_ [2]_ package;
-* "triangle": a different style of triangle plot (as produced by the
-  `PESummary <https://docs.ligo.org/lscsoft/pesummary/>`_ package [1]_) that can only be used for
-  pairs of parameters;
-* "reverse_triangle": another style of triangle plot (as produce by the
-  `PESummary <https://docs.ligo.org/lscsoft/pesummary/>`_ package [1]_) that has the 1D
-  distributions to the left/below rather than to the right/above the 2D distribution plot;
+  `corner.py <https://corner.readthedocs.io/en/latest/>`_ [1]_ package;
+* "triangle": a different style of triangle plot (using bounded 1D and 2D kernel density estimates,
+  with the 1D marginal distributions placed above and to the right of the 2D joint distribution)
+  that can only be used for pairs of parameters;
+* "reverse_triangle": another style of triangle plot that has the 1D marginal distributions placed
+  to the left and below rather than to the right and above the 2D distribution plot;
 * "contour": a contour plot that can be produced only for a pair of parameters.
 
 The examples are based on the outputs of the
 :ref:`Multiple detectors, software injection (circular polarisation)` example comparing CWInPy with
-the ``lalpulsar_parameter_estimation_nested`` code [3]_.
+the ``lalpulsar_parameter_estimation_nested`` code [2]_.
 
 Example: plotting 1D marginal posteriors 
 ----------------------------------------
@@ -95,12 +94,12 @@ Example: plotting 2D posteriors
 -------------------------------
 
 We can also produce plots of pairs of parameters that include 1D marginalised posterior
-distributions and 2D joint posterior distributions (over-plotting multiple results as ):
+distributions and 2D joint posterior distributions (over-plotting multiple results as above):
 
 Corner plot
 ^^^^^^^^^^^
 
-A "corner" plot, as produced with the `corner.py <https://corner.readthedocs.io/en/latest/>`_ [2]_
+A "corner" plot, as produced with the `corner.py <https://corner.readthedocs.io/en/latest/>`_ [1]_
 package, of a pair of parameters (in this case :math:`h_0` versus :math:`\cos{\iota}`) can be
 generated with, e.g.,:
 
@@ -238,9 +237,7 @@ Plotting API
 Plotting references
 -------------------
 
-.. [1] `C. Hoy & V. Raymond <https://doi.org/10.1016/j.softx.2021.100765>`_, *SoftwareX*, **15**, 100765 (2021)
+.. [1] `D. Foreman-Mackey <https://doi.org/10.21105/joss.00024>`_, *JOSS*, **1**, 2, 24, (2016)
 
-.. [2] `D. Foreman-Mackey <https://doi.org/10.21105/joss.00024>`_, *JOSS*, **1**, 2, 24, (2016)
-
-.. [3]  M. Pitkin, M. Isi, J. Veitch & G. Woan, `arXiv:1705.08978v1
+.. [2] M. Pitkin, M. Isi, J. Veitch & G. Woan, `arXiv:1705.08978v1
    <https://arxiv.org/abs/1705.08978v1>`_ (2017)

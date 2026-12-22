@@ -62,6 +62,7 @@ dependencies = [
     "requests-pelican",
     "scipy >=1.13.0",
     "scitokens",
+    "seaborn",
     "simpleeval",
     "solar-system-ephemerides>=1.0.0",
 ]
@@ -80,7 +81,6 @@ test = [
     "pytest-astropy",
     "pytest-cov",
     "pytest-runner",
-    "seaborn",
 ]
 # documentation
 docs = [
