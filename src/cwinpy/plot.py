@@ -12,6 +12,7 @@ from matplotlib.colors import ListedColormap, to_rgba
 from matplotlib.legend_handler import HandlerBase
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Polygon, Rectangle
+from matplotlib.ticker import ScalarFormatter
 from scipy.stats import gaussian_kde
 
 from .parfile import EPOCHPARS, TEMPOUNITS, PulsarParameters
@@ -126,6 +127,60 @@ def _make_closeable(fig):
     if not hasattr(fig, "close"):
         fig.close = lambda: plt.close(fig)
     return fig
+
+
+class _LaTeXScalarFormatter(ScalarFormatter):
+    """
+    ScalarFormatter that renders tick numbers and scientific offsets using
+    Computer Modern LaTeX mathtext without requiring an external TeX install.
+    """
+
+    def __init__(self, useOffset=True, useLocale=None):
+        super().__init__(useOffset=useOffset, useMathText=True, useLocale=useLocale)
+
+    def __call__(self, x, pos=None):
+        s = super().__call__(x, pos=pos)
+        if not s:
+            return s
+        s = s.replace(r"\mathdefault", "")
+        if not (s.startswith("$") and s.endswith("$")):
+            s = f"${s}$"
+        return s
+
+    def get_offset(self):
+        s = super().get_offset()
+        return s.replace(r"\mathdefault", "") if s else s
+
+
+def _apply_latex_math_styling(fig):
+    """
+    Configure Computer Modern LaTeX math styling for math labels and numeric
+    axis tick labels on ``fig``.
+    """
+
+    plt.rcParams["mathtext.fontset"] = "cm"
+    plt.rcParams["axes.formatter.use_mathtext"] = True
+
+    if fig is None:
+        return
+
+    for ax in fig.axes:
+        if not ax.get_visible() or not getattr(ax, "axison", True):
+            continue
+        for axis in (ax.xaxis, ax.yaxis):
+            fmt = axis.get_major_formatter()
+            if isinstance(fmt, ScalarFormatter) and not isinstance(
+                fmt, _LaTeXScalarFormatter
+            ):
+                new_fmt = _LaTeXScalarFormatter(
+                    useOffset=fmt.get_useOffset(),
+                    useLocale=fmt.get_useLocale(),
+                )
+                if hasattr(fmt, "_scientific"):
+                    new_fmt._scientific = fmt._scientific
+                if hasattr(fmt, "_powerlimits"):
+                    new_fmt._powerlimits = fmt._powerlimits
+                axis.set_major_formatter(new_fmt)
 
 
 def _alpha_cmap(color, cmap_name=None, max_alpha=0.85):
@@ -836,28 +891,33 @@ class Plot:
         density = kde(np.vstack((xm.ravel(), ym.ravel()))).reshape(xm.shape)
         return xg, yg, density
 
-    def _create_2d_axes(self, figsize=None):
+    def _create_2d_axes(self, figsize=None, constrained_layout=True):
         """
         Create axes layout for 2D ``contour``, ``triangle``, or ``reverse_triangle`` plots.
         """
 
+        layout = "constrained" if constrained_layout else None
+
         if self.plottype == "contour":
-            fig, _ = plt.subplots(figsize=figsize or (8, 6))
+            fig, _ = plt.subplots(figsize=figsize or (8, 6), layout=layout)
             return _make_closeable(fig)
 
         if self.plottype == "triangle":
+            gs_kw = {"width_ratios": [4, 1], "height_ratios": [1, 4]}
+            if not constrained_layout:
+                gs_kw.update({"wspace": 0.0, "hspace": 0.0})
             fig, axes = plt.subplots(
                 2,
                 2,
                 figsize=figsize or (8, 8),
-                gridspec_kw={
-                    "width_ratios": [4, 1],
-                    "height_ratios": [1, 4],
-                    "wspace": 0.0,
-                    "hspace": 0.0,
-                },
+                gridspec_kw=gs_kw,
+                layout=layout,
             )
             _make_closeable(fig)
+            if constrained_layout and fig.get_layout_engine() is not None:
+                fig.get_layout_engine().set(
+                    w_pad=0.02, h_pad=0.02, wspace=0.0, hspace=0.0
+                )
             ax_top, ax_blank = axes[0, 0], axes[0, 1]
             ax_2d, ax_right = axes[1, 0], axes[1, 1]
             ax_blank.axis("off")
@@ -866,16 +926,15 @@ class Plot:
             return (fig, ax_top, ax_2d, ax_right)
 
         # reverse_triangle layout: 1D marginals to the left and below the 2D panel
+        gs_kw = {"width_ratios": [1, 4], "height_ratios": [4, 1]}
+        if not constrained_layout:
+            gs_kw.update({"wspace": 0.06, "hspace": 0.06})
         fig, axes = plt.subplots(
             2,
             2,
             figsize=figsize or (8, 8),
-            gridspec_kw={
-                "width_ratios": [1, 4],
-                "height_ratios": [4, 1],
-                "wspace": 0.06,
-                "hspace": 0.06,
-            },
+            gridspec_kw=gs_kw,
+            layout=layout,
         )
         _make_closeable(fig)
         ax_left, ax_2d = axes[0, 0], axes[0, 1]
@@ -1003,6 +1062,12 @@ class Plot:
             removed from listed parameters. The removed value will be shown in
             the axes label. This only applies when plotting from posterior
             samples and not grids.
+        use_latex: bool
+            Use Computer Modern LaTeX math styling for math expressions in
+            labels and numeric axis tick labels. Default is True.
+        constrained_layout: bool
+            Use Matplotlib's constrained layout engine for the figure. Default
+            is True.
 
         Returns
         -------
@@ -1011,6 +1076,10 @@ class Plot:
         """
 
         colors = kwargs.get("colors", GW_OBSERVATORY_COLORS)
+        use_latex = kwargs.pop("use_latex", True)
+        if use_latex:
+            plt.rcParams["mathtext.fontset"] = "cm"
+            plt.rcParams["axes.formatter.use_mathtext"] = True
 
         self.remove_injected_value = kwargs.pop("remove_injected_value", [])
         if (
@@ -1220,6 +1289,8 @@ class Plot:
                         )
 
         self.fig = fig
+        if use_latex:
+            _apply_latex_math_styling(self.fig)
         return self.fig
 
     def _1d_plot_samples(self, **kwargs):
@@ -1245,9 +1316,11 @@ class Plot:
         low = kde_kwargs.pop("xlow", low)
         high = kde_kwargs.pop("xhigh", high)
         method = kde_kwargs.pop("method", method)
+        kde_lw = kde_kwargs.pop("linewidth", kde_kwargs.pop("lw", 0.5))
         shade_alpha = kde_kwargs.pop("alpha", 0.2 if show_hist else 0.25)
 
-        fig, ax = plt.subplots(figsize=kwargs.get("figsize", (8, 6)))
+        layout = "constrained" if kwargs.get("constrained_layout", True) else None
+        fig, ax = plt.subplots(figsize=kwargs.get("figsize", (8, 6)), layout=layout)
         _make_closeable(fig)
 
         for (label, df), color in zip(self._samples.items(), colors):
@@ -1269,7 +1342,9 @@ class Plot:
                 xk, yk = self._eval_1d_kde(
                     vals, low=low, high=high, method=method, **kde_kwargs
                 )
-                ax.plot(xk, yk, color=color, lw=1.5, label=None if show_hist else label)
+                ax.plot(
+                    xk, yk, color=color, lw=kde_lw, label=None if show_hist else label
+                )
                 ax.fill_between(xk, 0.0, yk, color=color, alpha=shade_alpha)
 
             if plot_percentile:
@@ -1305,7 +1380,8 @@ class Plot:
             fig = _make_closeable(kwargs["fig"])
             ax = fig.gca()
         else:
-            fig, ax = plt.subplots(figsize=kwargs.get("figsize", (8, 6)))
+            layout = "constrained" if kwargs.get("constrained_layout", True) else None
+            fig, ax = plt.subplots(figsize=kwargs.get("figsize", (8, 6)), layout=layout)
             _make_closeable(fig)
 
         for (label, grid), color in zip(self._grids.items(), colors):
@@ -1352,11 +1428,20 @@ class Plot:
         plot_percentile = kwargs.get("plot_percentile", False)
         kde_kwargs = kwargs.get("kde_kwargs", {})
         kde_2d_kwargs = kwargs.get("kde_2d_kwargs", kde_kwargs)
+        kde_lw = (
+            kde_kwargs.get("linewidth", kde_kwargs.get("lw", 0.5))
+            if isinstance(kde_kwargs, dict)
+            else 0.5
+        )
+        constrained_layout = kwargs.get("constrained_layout", True)
 
         xlow, xhigh, xmethod = self._get_param_bounds(p0)
         ylow, yhigh, ymethod = self._get_param_bounds(p1)
 
-        out = self._create_2d_axes(figsize=kwargs.get("figsize"))
+        out = self._create_2d_axes(
+            figsize=kwargs.get("figsize"),
+            constrained_layout=constrained_layout,
+        )
         if self.plottype == "contour":
             ax_2d = out.gca()
             ax_x = None
@@ -1411,10 +1496,10 @@ class Plot:
                 xk, px_kde = self._eval_1d_kde(x, low=xlow, high=xhigh, method=xmethod)
                 yk, py_kde = self._eval_1d_kde(y, low=ylow, high=yhigh, method=ymethod)
 
-                ax_x.plot(xk, px_kde, color=color, lw=1.5)
+                ax_x.plot(xk, px_kde, color=color, lw=kde_lw)
                 ax_x.fill_between(xk, 0.0, px_kde, color=color, alpha=0.25)
 
-                ax_y.plot(py_kde, yk, color=color, lw=1.5)
+                ax_y.plot(py_kde, yk, color=color, lw=kde_lw)
                 ax_y.fill_betweenx(yk, 0.0, py_kde, color=color, alpha=0.25)
 
                 if plot_percentile:
@@ -1473,7 +1558,14 @@ class Plot:
 
         existing = kwargs.get("fig", None)
         existingfig = existing is not None
-        out = existing if existingfig else self._create_2d_axes(kwargs.get("figsize"))
+        out = (
+            existing
+            if existingfig
+            else self._create_2d_axes(
+                kwargs.get("figsize"),
+                constrained_layout=kwargs.get("constrained_layout", True),
+            )
+        )
 
         if self.plottype == "contour":
             ax_2d = out.gca()
@@ -1582,8 +1674,12 @@ class Plot:
         colors = plotkwargs.pop("colors", list(self._sample_colors.values()))
         latex_labels = plotkwargs.pop("latex_labels", self.latex_labels)
         plot_percentile = plotkwargs.pop("plot_percentile", False)
+        constrained_layout = plotkwargs.pop("constrained_layout", True)
         plotkwargs.pop("grid2d", None)
         inj_color = plotkwargs.pop("injection_color", None)
+        plotkwargs.setdefault(
+            "use_math_text", bool(plt.rcParams["axes.formatter.use_mathtext"])
+        )
 
         # determine axis extents across all sample sets for each parameter
         extents = plotkwargs.pop("range", plotkwargs.pop("extent", {}))
@@ -1698,12 +1794,22 @@ class Plot:
                 if len(self.results) > 1:
                     Plot._rescale_marginal_lim(ax[i, i], axis="y")
 
+        if constrained_layout:
+            if hasattr(fig, "set_layout_engine"):
+                fig.set_layout_engine("constrained")
+                engine = fig.get_layout_engine()
+                if engine is not None:
+                    engine.set(w_pad=0.02, h_pad=0.02, hspace=0.02, wspace=0.02)
+            else:
+                fig.set_constrained_layout(True)
+
         if len(self.results) > 1:
             handles = [
                 Line2D([], [], color=c, lw=1.5, label=lbl)
                 for lbl, c in self._sample_colors.items()
             ]
-            fig.legend(handles=handles, frameon=False, loc="upper right")
+            leg = fig.legend(handles=handles, frameon=False, loc="upper right")
+            leg.set_in_layout(False)
 
         return fig
 
@@ -1789,7 +1895,8 @@ class Plot:
                 Line2D([], [], color=c, lw=1.5, label=lbl)
                 for lbl, c in all_colors.items()
             ]
-            fig.legend(handles=handles, frameon=False, loc="upper right")
+            leg = fig.legend(handles=handles, frameon=False, loc="upper right")
+            leg.set_in_layout(False)
 
         return fig
 
