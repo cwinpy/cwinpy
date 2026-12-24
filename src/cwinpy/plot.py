@@ -1,17 +1,25 @@
-import logging
 from pathlib import Path
 
+import corner
+import matplotlib.pyplot as plt
 import numpy as np
+import seaborn as sns
 from astropy.time import Time
 from bilby.core.grid import Grid
 from bilby.core.result import Result, read_in_result
 from gwpy.plot.colors import GW_OBSERVATORY_COLORS
+from matplotlib.colors import ListedColormap, to_rgba
 from matplotlib.legend_handler import HandlerBase
-from matplotlib.patches import Polygon, Rectangle
-from pesummary.conf import colorcycle
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch, Polygon, Rectangle
+from matplotlib.ticker import ScalarFormatter
+from scipy.stats import gaussian_kde
 
 from .parfile import EPOCHPARS, TEMPOUNITS, PulsarParameters
 from .utils import lalinference_to_bilby_result
+
+#: default colour cycle for non-detector result labels
+DEFAULT_COLORS = sns.color_palette("deep").as_hex()
 
 #: dictionary of common parameters and equivalent LaTeX format strings
 LATEX_LABELS = {
@@ -75,7 +83,7 @@ DEFAULT_BOUNDS = {
     "psiscalar": {"low": 0.0, "high": 2 * np.pi},
 }
 
-#: dictionary mapping colors to color map names.
+#: dictionary mapping colors to color map names
 COLOR_MAP = {
     "b": "Blues",
     "r": "Reds",
@@ -89,6 +97,16 @@ COLOR_MAP = {
     "#b0dd8b": "YlGn",
     "#4ba6ff": "Blues",
     "#9b59b6": "PuRd",
+    "#4c72b0": "Blues",
+    "#dd8452": "Oranges",
+    "#55a868": "Greens",
+    "#c44e52": "Reds",
+    "#8172b3": "Purples",
+    "#937860": "YlOrBr",
+    "#da8bc3": "PuRd",
+    "#8c8c8c": "Greys",
+    "#ccb974": "YlOrBr",
+    "#64b5cd": "BuGn",
 }
 
 #: list of allowed 1d plot types
@@ -99,6 +117,339 @@ TWOD_PLOT_TYPES = ["contour", "triangle", "reverse_triangle", "corner"]
 
 #: list of allowed nd plot types
 MULTID_PLOT_TYPES = ["corner"]
+
+
+def _make_closeable(fig):
+    """
+    Attach a convenience close() method to a Matplotlib Figure if absent.
+    """
+
+    if not hasattr(fig, "close"):
+        fig.close = lambda: plt.close(fig)
+    return fig
+
+
+class _LaTeXScalarFormatter(ScalarFormatter):
+    """
+    ScalarFormatter that renders tick numbers and scientific offsets using
+    Computer Modern LaTeX mathtext without requiring an external TeX install.
+    """
+
+    def __init__(self, useOffset=True, useLocale=None):
+        super().__init__(useOffset=useOffset, useMathText=True, useLocale=useLocale)
+
+    def __call__(self, x, pos=None):
+        s = super().__call__(x, pos=pos)
+        if not s:
+            return s
+        s = s.replace(r"\mathdefault", "")
+        if not (s.startswith("$") and s.endswith("$")):
+            s = f"${s}$"
+        return s
+
+    def get_offset(self):
+        s = super().get_offset()
+        return s.replace(r"\mathdefault", "") if s else s
+
+
+def _apply_latex_math_styling(fig):
+    """
+    Configure Computer Modern LaTeX math styling for math labels and numeric
+    axis tick labels on ``fig``.
+    """
+
+    plt.rcParams["mathtext.fontset"] = "cm"
+    plt.rcParams["axes.formatter.use_mathtext"] = True
+
+    if fig is None:
+        return
+
+    for ax in fig.axes:
+        if not ax.get_visible() or not getattr(ax, "axison", True):
+            continue
+        for axis in (ax.xaxis, ax.yaxis):
+            fmt = axis.get_major_formatter()
+            if isinstance(fmt, ScalarFormatter) and not isinstance(
+                fmt, _LaTeXScalarFormatter
+            ):
+                new_fmt = _LaTeXScalarFormatter(
+                    useOffset=fmt.get_useOffset(),
+                    useLocale=fmt.get_useLocale(),
+                )
+                if hasattr(fmt, "_scientific"):
+                    new_fmt._scientific = fmt._scientific
+                if hasattr(fmt, "_powerlimits"):
+                    new_fmt._powerlimits = fmt._powerlimits
+                axis.set_major_formatter(new_fmt)
+
+
+def _alpha_cmap(color, cmap_name=None, max_alpha=0.85):
+    """
+    Build a colormap whose opacity ramps smoothly from transparent at zero
+    density to ``max_alpha`` at peak density.
+    """
+
+    n = 256
+    if cmap_name is None and isinstance(color, str) and color in COLOR_MAP:
+        cmap_name = COLOR_MAP[color]
+
+    if cmap_name is not None:
+        base = plt.get_cmap(cmap_name)
+        rgba = base(np.linspace(0.0, 1.0, n))
+    else:
+        r, g, b, _ = to_rgba(color)
+        rgba = np.ones((n, 4), dtype=float)
+        rgba[:, 0] = np.linspace(1.0, r, n)
+        rgba[:, 1] = np.linspace(1.0, g, n)
+        rgba[:, 2] = np.linspace(1.0, b, n)
+
+    rgba[:, 3] = np.linspace(0.0, max_alpha, n)
+    rgba[0, 3] = 0.0
+    return ListedColormap(rgba)
+
+
+class Bounded1DKDE(gaussian_kde):
+    """
+    One-dimensional Gaussian KDE supporting hard lower and/or upper bounds
+    using boundary reflection or a logit/logarithmic coordinate transform.
+
+    Parameters
+    ----------
+    pts: array_like
+        1D array of sample points.
+    xlow: float, optional
+        Lower bound of the parameter domain.
+    xhigh: float, optional
+        Upper bound of the parameter domain.
+    method: str, optional
+        Boundary handling method: ``"Reflection"`` (default) or ``"Transform"``.
+    bw_method: str, scalar, or callable, optional
+        Bandwidth estimation method passed to :class:`scipy.stats.gaussian_kde`.
+    weights: array_like, optional
+        Optional sample weights passed to :class:`scipy.stats.gaussian_kde`.
+    """
+
+    def __init__(
+        self,
+        pts,
+        xlow=None,
+        xhigh=None,
+        method="Reflection",
+        bw_method=None,
+        weights=None,
+    ):
+        pts = np.atleast_1d(np.asarray(pts, dtype=float)).ravel()
+        self.xlow = float(xlow) if xlow is not None and np.isfinite(xlow) else None
+        self.xhigh = float(xhigh) if xhigh is not None and np.isfinite(xhigh) else None
+
+        if not isinstance(method, str) or method.lower() not in (
+            "reflection",
+            "transform",
+        ):
+            raise ValueError(f"Unknown bounded KDE method '{method}'")
+        self.method = method.lower()
+
+        if self.method == "transform" and (
+            self.xlow is not None or self.xhigh is not None
+        ):
+            if self.xlow is not None and self.xhigh is not None:
+                # map bounded interval (xlow, xhigh) to (-inf, inf) via logit
+                span = self.xhigh - self.xlow
+                u = np.clip((pts - self.xlow) / span, 1e-12, 1.0 - 1e-12)
+                y = np.log(u / (1.0 - u))
+            elif self.xlow is not None:
+                # map (xlow, inf) to (-inf, inf) via log
+                y = np.log(np.maximum(pts - self.xlow, 1e-300))
+            else:
+                # map (-inf, xhigh) to (-inf, inf) via log
+                y = np.log(np.maximum(self.xhigh - pts, 1e-300))
+            super().__init__(y, bw_method=bw_method, weights=weights)
+        else:
+            super().__init__(pts, bw_method=bw_method, weights=weights)
+
+    def evaluate(self, pts):
+        x_arr = np.atleast_1d(np.asarray(pts, dtype=float))
+        orig_shape = x_arr.shape
+        xf = x_arr.ravel()
+
+        if self.method == "transform" and (
+            self.xlow is not None or self.xhigh is not None
+        ):
+            pdf = np.zeros_like(xf, dtype=float)
+            if self.xlow is not None and self.xhigh is not None:
+                span = self.xhigh - self.xlow
+                inside = (xf > self.xlow) & (xf < self.xhigh)
+                if np.any(inside):
+                    u = (xf[inside] - self.xlow) / span
+                    y = np.log(u / (1.0 - u))
+                    pdf[inside] = super().evaluate(y) / (span * u * (1.0 - u))
+            elif self.xlow is not None:
+                inside = xf > self.xlow
+                if np.any(inside):
+                    dx = xf[inside] - self.xlow
+                    pdf[inside] = super().evaluate(np.log(dx)) / dx
+            else:
+                inside = xf < self.xhigh
+                if np.any(inside):
+                    dx = self.xhigh - xf[inside]
+                    pdf[inside] = super().evaluate(np.log(dx)) / dx
+            return pdf.reshape(orig_shape)
+
+        # evaluate standard KDE plus any reflected boundary images
+        pdf = super().evaluate(xf)
+        if self.xlow is not None:
+            pdf = pdf + super().evaluate(2.0 * self.xlow - xf)
+        if self.xhigh is not None:
+            pdf = pdf + super().evaluate(2.0 * self.xhigh - xf)
+
+        if self.xlow is not None:
+            pdf = np.where(xf >= self.xlow, pdf, 0.0)
+        if self.xhigh is not None:
+            pdf = np.where(xf <= self.xhigh, pdf, 0.0)
+
+        return pdf.reshape(orig_shape)
+
+    __call__ = evaluate
+
+
+class Bounded2DKDE(gaussian_kde):
+    """
+    Two-dimensional Gaussian KDE supporting rectangular parameter bounds via
+    boundary reflection.
+
+    Parameters
+    ----------
+    pts: array_like
+        Array of shape ``(2, N)`` (or ``(N, 2)``) containing 2D samples.
+    xlow, xhigh, ylow, yhigh: float, optional
+        Lower and upper bounds along the x and y axes.
+    bw_method: str, scalar, or callable, optional
+        Bandwidth estimation method passed to :class:`scipy.stats.gaussian_kde`.
+    weights: array_like, optional
+        Optional sample weights passed to :class:`scipy.stats.gaussian_kde`.
+    """
+
+    def __init__(
+        self,
+        pts,
+        xlow=None,
+        xhigh=None,
+        ylow=None,
+        yhigh=None,
+        bw_method=None,
+        weights=None,
+    ):
+        pts = np.asarray(pts, dtype=float)
+        if pts.ndim != 2:
+            raise ValueError("pts must be a 2D array")
+        if pts.shape[0] != 2 and pts.shape[1] == 2:
+            pts = pts.T
+
+        self.xlow = float(xlow) if xlow is not None and np.isfinite(xlow) else None
+        self.xhigh = float(xhigh) if xhigh is not None and np.isfinite(xhigh) else None
+        self.ylow = float(ylow) if ylow is not None and np.isfinite(ylow) else None
+        self.yhigh = float(yhigh) if yhigh is not None and np.isfinite(yhigh) else None
+
+        super().__init__(pts, bw_method=bw_method, weights=weights)
+
+        # determine which boundaries lie within 6 bandwidths of the samples
+        hx = float(np.sqrt(self.covariance[0, 0]))
+        hy = float(np.sqrt(self.covariance[1, 1]))
+        xmin, xmax = float(np.min(pts[0])), float(np.max(pts[0]))
+        ymin, ymax = float(np.min(pts[1])), float(np.max(pts[1]))
+
+        self._refl_xlow = self.xlow is not None and (xmin - self.xlow) <= 6.0 * hx
+        self._refl_xhigh = self.xhigh is not None and (self.xhigh - xmax) <= 6.0 * hx
+        self._refl_ylow = self.ylow is not None and (ymin - self.ylow) <= 6.0 * hy
+        self._refl_yhigh = self.yhigh is not None and (self.yhigh - ymax) <= 6.0 * hy
+
+    def evaluate(self, pts):
+        pts = np.asarray(pts, dtype=float)
+        if pts.ndim == 1:
+            pts = pts[:, None]
+        elif pts.shape[0] != 2 and pts.shape[1] == 2:
+            pts = pts.T
+
+        px, py = pts[0], pts[1]
+        in_bounds = np.ones(px.shape, dtype=bool)
+        if self.xlow is not None:
+            in_bounds &= px >= self.xlow
+        if self.xhigh is not None:
+            in_bounds &= px <= self.xhigh
+        if self.ylow is not None:
+            in_bounds &= py >= self.ylow
+        if self.yhigh is not None:
+            in_bounds &= py <= self.yhigh
+
+        pdf = np.zeros(px.shape, dtype=float)
+        if not np.any(in_bounds):
+            return pdf
+
+        px_in = px[in_bounds]
+        py_in = py[in_bounds]
+
+        xs = [px_in]
+        if self._refl_xlow:
+            xs.append(2.0 * self.xlow - px_in)
+        if self._refl_xhigh:
+            xs.append(2.0 * self.xhigh - px_in)
+
+        ys = [py_in]
+        if self._refl_ylow:
+            ys.append(2.0 * self.ylow - py_in)
+        if self._refl_yhigh:
+            ys.append(2.0 * self.yhigh - py_in)
+
+        val = np.zeros(px_in.shape, dtype=float)
+        for rx in xs:
+            for ry in ys:
+                val += super().evaluate(np.vstack((rx, ry)))
+
+        pdf[in_bounds] = val
+        return pdf
+
+    __call__ = evaluate
+
+
+def _weighted_credible_interval(values, weights, quantiles):
+    """
+    Compute weighted quantiles (in [0, 1]) for a 1D grid of values and weights.
+    """
+
+    x = np.asarray(values, dtype=float).ravel()
+    w = np.asarray(weights, dtype=float).ravel()
+    q = np.atleast_1d(np.asarray(quantiles, dtype=float))
+
+    order = np.argsort(x)
+    x = x[order]
+    w = np.maximum(w[order], 0.0)
+
+    total = float(np.sum(w))
+    if total <= 0.0:
+        return [float(v) for v in np.quantile(x, q)]
+
+    # use midpoint cumulative weights so endpoints span (0, 1) smoothly
+    cdf = (np.cumsum(w) - 0.5 * w) / total
+    res = np.interp(q, cdf, x)
+    return [float(v) for v in res]
+
+
+def _credible_contour_levels(density, levels):
+    """
+    Convert target credible probability fractions (e.g. ``[0.9]``) into
+    strictly increasing 2D density thresholds for ``matplotlib.axes.Axes.contour``.
+    """
+
+    flat = np.sort(np.asarray(density, dtype=float).ravel())[::-1]
+    total = float(np.sum(flat))
+    if total <= 0.0 or not np.isfinite(total):
+        return []
+
+    cdf = np.cumsum(flat) / total
+    probs = [lv / 100.0 if lv > 1.0 else float(lv) for lv in levels]
+    raw = [float(np.interp(p, cdf, flat)) for p in probs if 0.0 < p < 1.0]
+    unique_sorted = sorted(set(v for v in raw if 0.0 < v < flat[0]))
+    return unique_sorted
 
 
 class Plot:
@@ -221,8 +572,7 @@ class Plot:
                 if isinstance(self._results[key], Result):
                     for p in untrig:
                         if p in self._results[key].posterior.columns.values:
-                            # add in new column
-                            if p[0:3] == "cos":  # trig function
+                            if p[0:3] == "cos":
                                 tf = np.arccos
                             elif p[0:3] == "sin":
                                 tf = np.arcsin
@@ -230,15 +580,13 @@ class Plot:
                             self._results[key].posterior[p[3:]] = tf(
                                 self._results[key].posterior[p]
                             )
-
-                            # remove old column
                             self._results[key].posterior.drop(columns=p, inplace=True)
                 elif isinstance(self._results[key], Grid):
                     raise TypeError("Cannot invert trigonometric parameter in Grid")
 
         # store the available parameters for each result object
         self._results_parameters = {}
-        for key, value in self._results.items():
+        for key in self._results:
             if isinstance(self._results[key], Grid):
                 self._results_parameters[key] = sorted(self._results[key].priors.keys())
             else:
@@ -260,14 +608,11 @@ class Plot:
 
     @staticmethod
     def _parse_result(result):
-        # try reading in a results file by iterating over it being a bilby
-        # Result object, a bilby Grid object, or a LALInference produced file.
+        # try reading as a bilby Result, bilby Grid, or LALInference file
         if isinstance(result, (Grid, Result)):
-            # no parsing required
             return result
 
         success = False
-
         for iofunc in [read_in_result, Grid.read, lalinference_to_bilby_result]:
             try:
                 res = iofunc(result)
@@ -291,9 +636,8 @@ class Plot:
 
     @parameters.setter
     def parameters(self, parameters):
-        # if None the plot all parameters in the results files
+        # if None then plot all parameters in the results files
         if parameters is None:
-            # check for consistent parameters among results
             checkparams = list(self._results_parameters.values())[0]
 
             for params in self._results_parameters.values():
@@ -309,7 +653,6 @@ class Plot:
             else:
                 raise TypeError("parameters must be a string or list")
 
-            # make sure values are all lower case
             checkparams = [param.lower() for param in checkparams]
 
             # check that requested parameters are available for all results
@@ -364,15 +707,12 @@ class Plot:
         self._latex_labels = {}
         for param in self.parameters:
             try:
-                # check if label is supplied
                 label = labels[param]
             except (TypeError, KeyError):
                 if param in LATEX_LABELS:
-                    # use existing defined label
                     label = LATEX_LABELS[param]
                 else:
-                    # create label from parameter name
-                    label = param.replace("_", " ")  # remove _ characters
+                    label = param.replace("_", " ")
 
             self._latex_labels[param] = label
 
@@ -404,12 +744,11 @@ class Plot:
 
             self._injection_parameters = {}
             for param in self.parameters:
-                # check if inverted trigonometric function has been performed
-                # and if so invert parameter value if required
+                # invert trigonometric parameter value if required
                 if untrig is not None:
                     for p in untrig:
                         if param == p[3:] and self._pulsar[param] is None:
-                            if p[0:3] == "cos":  # trig function
+                            if p[0:3] == "cos":
                                 self._pulsar[param] = np.arccos(self._pulsar[p])
                             elif p[0:3] == "sin":
                                 self._pulsar[param] = np.arcsin(self._pulsar[p])
@@ -426,7 +765,6 @@ class Plot:
                                     self._pulsar[param], format="gps", scale="tt"
                                 ).mjd
                             else:
-                                # convert units as required
                                 self._injection_parameters[param] = (
                                     PulsarParameters.convert_to_units(
                                         param, self._pulsar[param]
@@ -453,12 +791,12 @@ class Plot:
 
         if hasattr(self, "_fig"):
             return self._fig
-        else:
-            return None
+        return None
 
     @fig.setter
     def fig(self, fig):
-        self._fig = fig[0] if isinstance(fig, tuple) else fig
+        raw_fig = fig[0] if isinstance(fig, tuple) else fig
+        self._fig = _make_closeable(raw_fig) if raw_fig is not None else None
 
     def savefig(self, fname, **kwargs):
         """
@@ -469,6 +807,211 @@ class Plot:
 
     # alias savefig to save
     save = savefig
+
+    def _get_param_bounds(self, param):
+        """
+        Return ``(low, high, method)`` for a parameter, ignoring default bounds
+        if samples extend outside them.
+        """
+
+        bounds = DEFAULT_BOUNDS.get(param, {})
+        outside = self._outside_bounds.get(param, False)
+        low = bounds.get("low") if not outside else None
+        high = bounds.get("high") if not outside else None
+        method = bounds.get("method", "Reflection")
+        return low, high, method
+
+    def _get_truth_value(self, param):
+        """
+        Return the offset-adjusted truth/injection value for ``param``, or ``None``.
+        """
+
+        if self.injection_parameters is None:
+            return None
+        val = self.injection_parameters.get(param)
+        if val is None:
+            return None
+        if param in self.remove_injected_value:
+            return 0.0
+        return float(val - self.parameter_offsets.get(param, 0.0))
+
+    @staticmethod
+    def _eval_1d_kde(samples, low=None, high=None, method="Reflection", **kde_kwargs):
+        """
+        Evaluate a bounded 1D KDE over a padded grid clamped to parameter bounds.
+        """
+
+        ngrid = int(kde_kwargs.get("gridsize", 500))
+        bw_method = kde_kwargs.get("bw_method", None)
+        smin = float(np.min(samples))
+        smax = float(np.max(samples))
+        span = smax - smin if smax > smin else 1.0
+        pad = 0.1 * span
+
+        xmin = max(low, smin - pad) if low is not None else smin - pad
+        xmax = min(high, smax + pad) if high is not None else smax + pad
+        x_eval = np.linspace(xmin, xmax, ngrid)
+
+        kde = Bounded1DKDE(
+            samples, xlow=low, xhigh=high, method=method, bw_method=bw_method
+        )
+        return x_eval, kde(x_eval)
+
+    @staticmethod
+    def _eval_2d_kde(x, y, xlow=None, xhigh=None, ylow=None, yhigh=None, **kde_kwargs):
+        """
+        Evaluate a bounded 2D KDE on a regular meshgrid clamped to bounds.
+        """
+
+        ngrid = int(kde_kwargs.get("gridsize", 100))
+        bw_method = kde_kwargs.get("bw_method", None)
+
+        xmin, xmax = float(np.min(x)), float(np.max(x))
+        ymin, ymax = float(np.min(y)), float(np.max(y))
+        xpad = 0.1 * (xmax - xmin if xmax > xmin else 1.0)
+        ypad = 0.1 * (ymax - ymin if ymax > ymin else 1.0)
+
+        gx0 = max(xlow, xmin - xpad) if xlow is not None else xmin - xpad
+        gx1 = min(xhigh, xmax + xpad) if xhigh is not None else xmax + xpad
+        gy0 = max(ylow, ymin - ypad) if ylow is not None else ymin - ypad
+        gy1 = min(yhigh, ymax + ypad) if yhigh is not None else ymax + ypad
+
+        xg = np.linspace(gx0, gx1, ngrid)
+        yg = np.linspace(gy0, gy1, ngrid)
+        xm, ym = np.meshgrid(xg, yg, indexing="xy")
+
+        kde = Bounded2DKDE(
+            np.vstack((x, y)),
+            xlow=xlow,
+            xhigh=xhigh,
+            ylow=ylow,
+            yhigh=yhigh,
+            bw_method=bw_method,
+        )
+        density = kde(np.vstack((xm.ravel(), ym.ravel()))).reshape(xm.shape)
+        return xg, yg, density
+
+    def _create_2d_axes(self, figsize=None, constrained_layout=True):
+        """
+        Create axes layout for 2D ``contour``, ``triangle``, or ``reverse_triangle`` plots.
+        """
+
+        layout = "constrained" if constrained_layout else None
+
+        if self.plottype == "contour":
+            fig, _ = plt.subplots(figsize=figsize or (8, 6), layout=layout)
+            return _make_closeable(fig)
+
+        if self.plottype == "triangle":
+            gs_kw = {"width_ratios": [4, 1], "height_ratios": [1, 4]}
+            if not constrained_layout:
+                gs_kw.update({"wspace": 0.0, "hspace": 0.0})
+            fig, axes = plt.subplots(
+                2,
+                2,
+                figsize=figsize or (8, 8),
+                gridspec_kw=gs_kw,
+                layout=layout,
+            )
+            _make_closeable(fig)
+            if constrained_layout and fig.get_layout_engine() is not None:
+                fig.get_layout_engine().set(
+                    w_pad=0.02, h_pad=0.02, wspace=0.0, hspace=0.0
+                )
+            ax_top, ax_blank = axes[0, 0], axes[0, 1]
+            ax_2d, ax_right = axes[1, 0], axes[1, 1]
+            ax_blank.axis("off")
+            ax_top.tick_params(labelbottom=False)
+            ax_right.tick_params(labelleft=False)
+            return (fig, ax_top, ax_2d, ax_right)
+
+        # reverse_triangle layout: 1D marginals to the left and below the 2D panel
+        gs_kw = {"width_ratios": [1, 4], "height_ratios": [4, 1]}
+        if not constrained_layout:
+            gs_kw.update({"wspace": 0.06, "hspace": 0.06})
+        fig, axes = plt.subplots(
+            2,
+            2,
+            figsize=figsize or (8, 8),
+            gridspec_kw=gs_kw,
+            layout=layout,
+        )
+        _make_closeable(fig)
+        ax_left, ax_2d = axes[0, 0], axes[0, 1]
+        ax_blank, ax_bottom = axes[1, 0], axes[1, 1]
+        ax_blank.axis("off")
+
+        sns.despine(ax=ax_left, top=True, right=True, bottom=True, left=False)
+        ax_left.tick_params(bottom=False, labelbottom=False)
+
+        sns.despine(ax=ax_bottom, top=True, right=True, left=True, bottom=False)
+        ax_bottom.tick_params(left=False, labelleft=False)
+
+        sns.despine(ax=ax_2d, top=True, right=True, left=True, bottom=True)
+        ax_2d.tick_params(left=False, labelleft=False, bottom=False, labelbottom=False)
+
+        return (fig, ax_left, ax_2d, ax_bottom)
+
+    def _draw_2d_truths(self, fig_or_tuple, truth_color="k"):
+        """
+        Draw simulated/true parameter crosshairs on a 2D contour or triangle figure.
+        """
+
+        tx = self._get_truth_value(self.parameters[0])
+        ty = self._get_truth_value(self.parameters[1])
+        if tx is None and ty is None:
+            return
+
+        if self.plottype == "contour":
+            ax_2d = fig_or_tuple.gca()
+            ax_x = None
+            ax_y = None
+        elif self.plottype == "triangle":
+            _, ax_x, ax_2d, ax_y = fig_or_tuple
+        else:
+            _, ax_y, ax_2d, ax_x = fig_or_tuple
+
+        if tx is not None:
+            ax_2d.axvline(tx, color=truth_color, lw=0.9)
+            if ax_x is not None:
+                ax_x.axvline(tx, color=truth_color, lw=0.9)
+        if ty is not None:
+            ax_2d.axhline(ty, color=truth_color, lw=0.9)
+            if ax_y is not None:
+                ax_y.axhline(ty, color=truth_color, lw=0.9)
+        if tx is not None and ty is not None:
+            ax_2d.plot(tx, ty, "o", color=truth_color, markersize=6)
+
+    @staticmethod
+    def _rescale_marginal_lim(ax, axis="y"):
+        """
+        Rescale a 1D marginal axis upper density limit to 110% of its artists.
+        """
+
+        idx = 1 if axis == "y" else 0
+        vmax = 0.0
+        for child in ax.get_children():
+            if isinstance(child, Polygon):
+                xy = child.get_xy()
+                if xy.size > 0:
+                    vmax = max(vmax, float(np.nanmax(xy[:, idx])))
+            elif isinstance(child, Patch) and not isinstance(child, Rectangle):
+                verts = child.get_path().vertices
+                if verts.size > 0:
+                    vmax = max(vmax, float(np.nanmax(verts[:, idx])))
+            elif isinstance(child, Line2D) and child.get_transform() == ax.transData:
+                data = np.asarray(
+                    child.get_ydata() if axis == "y" else child.get_xdata(),
+                    dtype=float,
+                )
+                if data.size > 0 and np.any(np.isfinite(data)):
+                    vmax = max(vmax, float(np.nanmax(data)))
+
+        if vmax > 0.0:
+            if axis == "y":
+                ax.set_ylim(0.0, 1.1 * vmax)
+            else:
+                ax.set_xlim(0.0, 1.1 * vmax)
 
     def plot(self, **kwargs):
         """
@@ -486,9 +1029,8 @@ class Plot:
         be ``True``). For 1D plots using the "kde" option, arguments for the
         KDE can be passed using a ``kde_kwargs`` dictionary keyword argument.
 
-        When using the "contour" option the keyword arguments for
-        :func:`corner.hist2d` can be used (note that here the
-        ``plot_datapoints`` option will default to ``False``).
+        When using the "contour" option, credible contour levels (default
+        ``[0.9]``) and ``plot_datapoints`` (default ``False``) can be passed.
 
         For "corner" plots the keyword options for :func:`corner.corner` can be
         used.
@@ -504,7 +1046,7 @@ class Plot:
             A dictionary of colour codes keyed to the keys of the ``results``.
             By default the GWpy colour scheme will be used for results keyed by
             GW detector prefixes. If keys are not known detector prefixes then
-            the PESummary default color cycle will be used.
+            the default seaborn deep colour cycle will be used.
         grid2d: bool
             If plotting a `corner` plot, and overplotting Grid-based
             posteriors, set this to True to show the 2D Grid-based posterior
@@ -520,6 +1062,12 @@ class Plot:
             removed from listed parameters. The removed value will be shown in
             the axes label. This only applies when plotting from posterior
             samples and not grids.
+        use_latex: bool
+            Use Computer Modern LaTeX math styling for math expressions in
+            labels and numeric axis tick labels. Default is True.
+        constrained_layout: bool
+            Use Matplotlib's constrained layout engine for the figure. Default
+            is True.
 
         Returns
         -------
@@ -527,8 +1075,11 @@ class Plot:
             The :class:`matplotlib.figure.Figure` object.
         """
 
-        # get colors
         colors = kwargs.get("colors", GW_OBSERVATORY_COLORS)
+        use_latex = kwargs.pop("use_latex", True)
+        if use_latex:
+            plt.rcParams["mathtext.fontset"] = "cm"
+            plt.rcParams["axes.formatter.use_mathtext"] = True
 
         self.remove_injected_value = kwargs.pop("remove_injected_value", [])
         if (
@@ -546,23 +1097,23 @@ class Plot:
 
         # check for samples outside the default bounds
         self._outside_bounds = {
-            param: any(
-                [
+            param: (
+                any(
                     np.min(self._samples[det][param])
                     < DEFAULT_BOUNDS.get(param, {}).get("low", -np.inf)
                     or np.max(self._samples[det][param])
                     > DEFAULT_BOUNDS.get(param, {}).get("high", np.inf)
                     for det in self._samples
-                ]
+                )
+                if len(self._samples) > 0
+                else False
             )
-            if len(self._samples) > 0
-            else False
             for param in self.parameters
         }
 
         # get Grid posteriors
         self._grids = {
-            label: [value, value.ln_evidence]  # store grid and log evidence
+            label: [value, value.ln_evidence]
             for label, value in self.results.items()
             if isinstance(value, Grid)
         }
@@ -583,7 +1134,6 @@ class Plot:
                             parameter
                         ]
 
-                        # add offset to the latex label
                         if i == 0:
                             offsetstr = f"{self.injection_parameters[parameter]:.4e}"
                             a, b = offsetstr.split("e")
@@ -592,15 +1142,13 @@ class Plot:
                                 offsetstr = (
                                     f"{self.injection_parameters[parameter]:.4f}"
                                 )
-                                offset = float(offsetstr)
                             else:
-                                offset = float(offsetstr)
                                 offsetstr = a + rf"\!\times\!10^{{{int(b)}}}"
 
                             label_suffix = rf" [${{\scriptstyle {offsetstr}}}$]"
                             self.latex_labels[parameter] += label_suffix
 
-        # apply offsets for slightly nicer plots axes
+        # apply offsets for slightly nicer plot axes
         self.parameter_offsets = {parameter: 0.0 for parameter in self.parameters}
         if len(self._grids) == 0 and len(self._samples) == 1:
             for label in self._samples:
@@ -611,9 +1159,12 @@ class Plot:
                     ]
                     label_suffix = ""
 
-                    # offset values
                     median = np.median(self._samples[label][parameter])
-                    relwidth = np.abs((srange[1] - srange[0]) / median)
+                    relwidth = (
+                        np.abs((srange[1] - srange[0]) / median)
+                        if median != 0.0
+                        else np.inf
+                    )
 
                     if relwidth < 1e-4:
                         offsetstr = f"{median:.4e}"
@@ -627,7 +1178,6 @@ class Plot:
                             offsetstr = a + rf"\!\times\!10^{{{int(b)}}}"
 
                         self.parameter_offsets[parameter] = offset
-
                         self._samples[label][parameter] -= offset
                         label_suffix = rf" [${{\scriptstyle {offsetstr}}}$]"
 
@@ -637,12 +1187,11 @@ class Plot:
         for j, res in enumerate([self._samples, self._grids]):
             colordicts.append({})
 
-            # check if joint analysis key is concatenation of the other keys
             if len(res) > 0:
                 keys = list(res.keys())
                 mlk = np.argmax([len(k) for k in keys])
                 sk = [k for k in keys if len(k) < len(keys[mlk])]
-                jointk = all([k in keys[mlk] for k in sk])
+                jointk = all(k in keys[mlk] for k in sk)
 
             for i, key in enumerate(res):
                 if key in colors:
@@ -650,44 +1199,38 @@ class Plot:
                 elif key.lower() == "joint" or (
                     len(keys) > 2 and jointk and key == keys[mlk]
                 ):
-                    # if using "Joint" or concatenated detector string as the
-                    # multi-detector analysis key, set the color to black
                     colordicts[-1][key] = "k"
                 else:
-                    # use PESummary color cycle
-                    colordicts[-1][key] = list(colorcycle)[
-                        (j * 2 + i) % len(colorcycle)
+                    colordicts[-1][key] = DEFAULT_COLORS[
+                        (j * 2 + i) % len(DEFAULT_COLORS)
                     ]
 
-        # store original keywords arguments
+        self._sample_colors = colordicts[0]
+        self._grid_colors = colordicts[1]
+
         origkwargs = kwargs.copy()
 
         # plot samples
         fig = None
         if len(self._samples) > 0:
-            kwargs["colors"] = list(colordicts[0].values())
+            kwargs["colors"] = list(self._sample_colors.values())
             if self._num_parameters == 1:
                 fig = self._1d_plot_samples(**kwargs)
             elif self._num_parameters == 2 and self.plottype != "corner":
                 fig = self._2d_plot_samples(**kwargs)
             else:
                 if "truths" not in kwargs and self.injection_parameters:
-                    kwargs["truths"] = [
-                        None
-                        if self.injection_parameters.get(p, None) is None
-                        else 0.0
-                        if p in self.remove_injected_value
-                        else self.injection_parameters[p]
-                        for p in self.parameters
-                    ]
+                    truths = [self._get_truth_value(p) for p in self.parameters]
+                    if any(t is not None for t in truths):
+                        kwargs["truths"] = truths
 
                 fig = self._nd_plot_samples(**kwargs)
 
-        # restore keywords
-        kwargs = origkwargs
+        kwargs = origkwargs.copy()
 
+        # plot grids
         if len(self._grids) > 0:
-            kwargs["colors"] = list(colordicts[1].values())
+            kwargs["colors"] = list(self._grid_colors.values())
             if fig is not None and "fig" not in kwargs:
                 kwargs["fig"] = fig
             if self._num_parameters == 1:
@@ -697,11 +1240,10 @@ class Plot:
             else:
                 fig = self._nd_plot_grid(**kwargs)
 
-        # add further figure information
+        # finalise axis limits and 1D injection lines
         if self._num_parameters == 1:
             ax = fig.gca()
 
-            # set figure bounds if outside defaults
             if self.parameters[0] in DEFAULT_BOUNDS:
                 _set_axes_limits(
                     ax,
@@ -710,21 +1252,13 @@ class Plot:
                     no_default=self._outside_bounds[self.parameters[0]],
                 )
 
-            # add injection values
-            if self.injection_parameters is not None:
-                if self.injection_parameters[self.parameters[0]] is not None:
-                    ax.axvline(
-                        (
-                            (
-                                self.injection_parameters[self.parameters[0]]
-                                if self.parameters[0] not in self.remove_injected_value
-                                else 0.0
-                            )
-                            - self.parameter_offsets[self.parameters[0]]
-                        ),
-                        color=kwargs.get("injection_color", "k"),
-                        linewidth=1,
-                    )
+            truth_val = self._get_truth_value(self.parameters[0])
+            if truth_val is not None:
+                ax.axvline(
+                    truth_val,
+                    color=origkwargs.get("injection_color", "k"),
+                    linewidth=1,
+                )
         elif self._num_parameters == 2:
             if "triangle" in self.plottype:
                 a1, a2, a3 = fig[1:]
@@ -735,7 +1269,6 @@ class Plot:
                     else self.parameters[1::-1]
                 )
 
-                # set figure bounds if outside defaults
                 for param, axes, axis in zip(params, [[a1, a2], [a2, a3]], order):
                     for ax in axes:
                         _set_axes_limits(
@@ -744,8 +1277,20 @@ class Plot:
                             axis=axis,
                             no_default=self._outside_bounds[param],
                         )
+            elif self.plottype == "contour":
+                ax = fig.gca()
+                for param, axis in zip(self.parameters[:2], ["x", "y"]):
+                    if param in DEFAULT_BOUNDS:
+                        _set_axes_limits(
+                            ax,
+                            param,
+                            axis=axis,
+                            no_default=self._outside_bounds[param],
+                        )
 
         self.fig = fig
+        if use_latex:
+            _apply_latex_math_styling(self.fig)
         return self.fig
 
     def _1d_plot_samples(self, **kwargs):
@@ -753,68 +1298,72 @@ class Plot:
         Create 1D plots from posterior samples.
         """
 
-        from pesummary.core.plots.plot import _1d_comparison_histogram_plot
-
         param = self.parameters[0]
+        colors = kwargs.get("colors", list(self._sample_colors.values()))
+        plot_percentile = kwargs.get("plot_percentile", False)
+        kde_kwargs = kwargs.get("kde_kwargs", {}).copy()
+        hist_kwargs = kwargs.get("hist_kwargs", {}).copy()
 
-        if self.plottype == "kde":
-            # set for plotting a KDE
-            kwargs["kde"] = True
-            kwargs["hist"] = False
-        elif self.plottype == "hist":
-            # set whether or not to also plot the KDE
-            kwargs["kde"] = self.kde
+        show_hist = self.plottype == "hist"
+        show_kde = self.plottype == "kde" or (self.plottype == "hist" and self.kde)
 
-        if "plot_percentile" not in kwargs:
-            kwargs["plot_percentile"] = False
+        bins = hist_kwargs.pop("bins", kwargs.get("bins", 50))
+        density = hist_kwargs.pop("density", True)
+        histtype = hist_kwargs.pop("histtype", "step")
+        lw = hist_kwargs.pop("linewidth", hist_kwargs.pop("lw", 1.5))
 
-        kde_kwargs = kwargs.pop("kde_kwargs", {})
-        if kwargs["kde"]:
-            from pesummary.utils.bounded_1d_kde import bounded_1d_kde
+        low, high, method = self._get_param_bounds(param)
+        low = kde_kwargs.pop("xlow", low)
+        high = kde_kwargs.pop("xhigh", high)
+        method = kde_kwargs.pop("method", method)
+        kde_lw = kde_kwargs.pop("linewidth", kde_kwargs.pop("lw", 0.5))
+        shade_alpha = kde_kwargs.pop("alpha", 0.2 if show_hist else 0.25)
 
-            # add bounds
-            if param in DEFAULT_BOUNDS:
-                kde_kwargs["xlow"] = (
-                    DEFAULT_BOUNDS[param]["low"]
-                    if "low" in DEFAULT_BOUNDS[param]
-                    and not self._outside_bounds[param]
-                    else None
+        layout = "constrained" if kwargs.get("constrained_layout", True) else None
+        fig, ax = plt.subplots(figsize=kwargs.get("figsize", (8, 6)), layout=layout)
+        _make_closeable(fig)
+
+        for (label, df), color in zip(self._samples.items(), colors):
+            vals = np.asarray(df[param], dtype=float)
+
+            if show_hist:
+                ax.hist(
+                    vals,
+                    bins=bins,
+                    density=density,
+                    histtype=histtype,
+                    color=color,
+                    linewidth=lw,
+                    label=label,
+                    **hist_kwargs,
                 )
-                kde_kwargs["xhigh"] = (
-                    DEFAULT_BOUNDS[param]["high"]
-                    if "high" in DEFAULT_BOUNDS[param]
-                    and not self._outside_bounds[param]
-                    else None
+
+            if show_kde:
+                xk, yk = self._eval_1d_kde(
+                    vals, low=low, high=high, method=method, **kde_kwargs
                 )
-                kde_kwargs["method"] = (
-                    DEFAULT_BOUNDS[param]["method"]
-                    if "method" in DEFAULT_BOUNDS[param]
-                    else "Reflection"
+                ax.plot(
+                    xk, yk, color=color, lw=kde_lw, label=None if show_hist else label
                 )
+                ax.fill_between(xk, 0.0, yk, color=color, alpha=shade_alpha)
 
-                kde_kwargs["kde_kernel"] = bounded_1d_kde
+            if plot_percentile:
+                ql, qh = np.quantile(vals, [0.05, 0.95])
+                ax.axvline(ql, color=color, ls="--", lw=1.0)
+                ax.axvline(qh, color=color, ls="--", lw=1.0)
 
-        singlesamps = [self._samples[key][param].values for key in self._samples]
+        ax.set_xlabel(kwargs.get("xlabel", self.latex_labels[param]))
+        ax.set_ylabel(kwargs.get("ylabel", "Probability Density"))
+        ax.set_ylim(bottom=0.0)
+        if kwargs.get("grid", show_hist):
+            ax.grid(True, alpha=0.35)
 
-        origkwargs = kwargs.copy()
-        colors = kwargs.pop("colors")
-
-        with DisableLogger():
-            fig = _1d_comparison_histogram_plot(
-                self.parameters[0],
-                singlesamps,
-                colors,
-                self.latex_labels[param],
-                list(self._samples.keys()),
-                kde_kwargs=kde_kwargs,
-                **kwargs,
-            )
-
-        # remove legend if this is the only result to plot
-        if len(self.results) == 1:
-            fig.axes[0].get_legend().remove()
-
-        kwargs = origkwargs
+        if len(self._samples) > 1 and len(self._grids) == 0:
+            handles = [
+                Line2D([], [], color=c, lw=1.5, label=lbl)
+                for lbl, c in self._sample_colors.items()
+            ]
+            ax.legend(handles=handles, frameon=False, loc="best")
 
         return fig
 
@@ -823,422 +1372,401 @@ class Plot:
         Create 1D plots from posterior grids.
         """
 
-        from pesummary.core.plots.plot import _1d_analytic_plot
+        param = self.parameters[0]
+        colors = kwargs.get("colors", list(self._grid_colors.values()))
+        plot_percentile = kwargs.get("plot_percentile", False)
 
-        origkwargs = kwargs.copy()
-
-        if "fig" not in kwargs:
-            from pesummary.core.plots.figure import figure
-
-            fig, ax = figure(gca=True)
-            kwargs["fig"] = fig
-            existingfig = False
-        else:
-            fig = kwargs["fig"]
+        if "fig" in kwargs and kwargs["fig"] is not None:
+            fig = _make_closeable(kwargs["fig"])
             ax = fig.gca()
-            existingfig = True
+        else:
+            layout = "constrained" if kwargs.get("constrained_layout", True) else None
+            fig, ax = plt.subplots(figsize=kwargs.get("figsize", (8, 6)), layout=layout)
+            _make_closeable(fig)
 
-            # get existing legend info if using a KDE plot
-            if self.plottype == "kde":
-                texts = [
-                    text.get_text() for text in fig.axes[0].get_legend().get_texts()
-                ]
-                leglines = fig.axes[0].get_legend().get_lines()
-
-        colors = kwargs.pop("colors")
-
-        if "plot_percentile" not in kwargs:
-            # don't plot percentiles by default
-            kwargs["plot_percentile"] = False
-
-        for i, (label, grid) in enumerate(self._grids.items()):
-            x = grid[0].sample_points[self.parameters[0]]
-
+        for (label, grid), color in zip(self._grids.items(), colors):
+            x = grid[0].sample_points[param]
             pdf = np.exp(
-                grid[0].marginalize_ln_posterior(not_parameters=self.parameters[0])
-                - grid[1]
+                grid[0].marginalize_ln_posterior(not_parameters=param) - grid[1]
             )
-            kwargs["label"] = label
-            kwargs["color"] = colors[i]
-            kwargs["title"] = False
+            ax.plot(x, pdf, color=color, lw=1.5, label=label)
 
-            fig = _1d_analytic_plot(
-                self.parameters[0],
-                x,
-                pdf,
-                self.latex_labels[self.parameters[0]],
-                ax=ax,
-                **kwargs,
-            )
+            if plot_percentile:
+                ql, qh = self._credible_interval_grid(grid[0], param, [0.05, 0.95])
+                ax.axvline(ql, color=color, ls="--", lw=1.0)
+                ax.axvline(qh, color=color, ls="--", lw=1.0)
 
-        # update the legend
-        if existingfig or len(self._grids) > 1:
-            from matplotlib.lines import Line2D
+        ax.set_xlabel(kwargs.get("xlabel", self.latex_labels[param]))
+        ax.set_ylabel(kwargs.get("ylabel", "Probability Density"))
+        ax.set_ylim(bottom=0.0)
+        Plot._rescale_marginal_lim(ax, axis="y")
 
-            curhandles, labels = ax.get_legend_handles_labels()
-            handles = []
-
-            if self.plottype == "kde":
-                # add in values from KDE plot
-                curhandles = leglines + curhandles
-                labels = texts + labels
-
-            for handle, label in zip(curhandles, labels):
-                # switch any Patches labels to Line2D objects
-                legcolor = (
-                    handle.get_color()
-                    if isinstance(handle, Line2D)
-                    else handle.get_edgecolor()
-                )
-                handles.append(Line2D([], [], color=legcolor, label=label))
-
-            ax.legend(handles=handles)
-
-        kwargs = origkwargs
+        if len(self.results) > 1:
+            all_colors = {**self._sample_colors, **self._grid_colors}
+            handles = [
+                Line2D([], [], color=c, lw=1.5, label=lbl)
+                for lbl, c in all_colors.items()
+            ]
+            ax.legend(handles=handles, frameon=False, loc="best")
 
         return fig
 
     def _2d_plot_samples(self, **kwargs):
         """
-        Create 2D plots from posterior samples.
+        Create 2D plots (``contour``, ``triangle``, or ``reverse_triangle``)
+        from posterior samples.
         """
 
-        from pesummary.utils.bounded_1d_kde import bounded_1d_kde
-        from pesummary.utils.bounded_2d_kde import Bounded_2d_kde
+        p0, p1 = self.parameters[0], self.parameters[1]
+        colors = kwargs.get("colors", list(self._sample_colors.values()))
+        levels = kwargs.get("levels", [0.9])
+        if levels is None:
+            levels = [0.9]
+        fill_2d = kwargs.get("fill", "triangle" in self.plottype)
+        fill_contours = kwargs.get("fill_contours", False)
+        plot_datapoints = kwargs.get("plot_datapoints", False)
+        plot_percentile = kwargs.get("plot_percentile", False)
+        kde_kwargs = kwargs.get("kde_kwargs", {})
+        kde_2d_kwargs = kwargs.get("kde_2d_kwargs", kde_kwargs)
+        kde_lw = (
+            kde_kwargs.get("linewidth", kde_kwargs.get("lw", 0.5))
+            if isinstance(kde_kwargs, dict)
+            else 0.5
+        )
+        constrained_layout = kwargs.get("constrained_layout", True)
 
-        # get bounds
-        lows = []
-        highs = []
-        methods = []
-        for param in self.parameters[0:2]:
-            if param in DEFAULT_BOUNDS:
-                lows.append(
-                    DEFAULT_BOUNDS[param]["low"]
-                    if "low" in DEFAULT_BOUNDS[param]
-                    else None
-                )
-                highs.append(
-                    DEFAULT_BOUNDS[param]["high"]
-                    if "high" in DEFAULT_BOUNDS[param]
-                    else None
-                )
-                methods.append(
-                    DEFAULT_BOUNDS[param]["method"]
-                    if "method" in DEFAULT_BOUNDS[param]
-                    else "Reflection"
-                )
+        xlow, xhigh, xmethod = self._get_param_bounds(p0)
+        ylow, yhigh, ymethod = self._get_param_bounds(p1)
 
-        if self.plottype == "triangle":
-            from pesummary.core.plots.publication import triangle_plot as plotfunc
-        elif self.plottype == "reverse_triangle":
-            from pesummary.core.plots.publication import (
-                reverse_triangle_plot as plotfunc,
-            )
+        out = self._create_2d_axes(
+            figsize=kwargs.get("figsize"),
+            constrained_layout=constrained_layout,
+        )
+        if self.plottype == "contour":
+            ax_2d = out.gca()
+            ax_x = None
+            ax_y = None
+        elif self.plottype == "triangle":
+            _, ax_x, ax_2d, ax_y = out
         else:
-            # contour plot
-            from pesummary.core.plots.publication import (
-                comparison_twod_contour_plot as plotfunc,
+            _, ax_y, ax_2d, ax_x = out
+
+        for (label, df), color in zip(self._samples.items(), colors):
+            x = np.asarray(df[p0], dtype=float)
+            y = np.asarray(df[p1], dtype=float)
+
+            if plot_datapoints:
+                ax_2d.plot(x, y, "o", color=color, alpha=0.15, markersize=2, zorder=-5)
+
+            xg, yg, density = self._eval_2d_kde(
+                x,
+                y,
+                xlow=xlow,
+                xhigh=xhigh,
+                ylow=ylow,
+                yhigh=yhigh,
+                **(kde_2d_kwargs if isinstance(kde_2d_kwargs, dict) else {}),
             )
 
-            # set KDE information
-            kwargs.update(
-                {
-                    "kde": Bounded_2d_kde,
-                    "kde_kwargs": {
-                        "xlow": lows[0],
-                        "xhigh": highs[0],
-                        "ylow": lows[1],
-                        "yhigh": highs[1],
-                    },
-                }
-            )
+            if fill_2d:
+                ax_2d.pcolormesh(
+                    xg,
+                    yg,
+                    density,
+                    cmap=_alpha_cmap(color),
+                    shading="gouraud",
+                    zorder=-2,
+                )
 
-            # default to not showing data points
-            if "plot_datapoints" not in kwargs:
-                kwargs["plot_datapoints"] = False
+            c_levels = _credible_contour_levels(density, levels)
+            if c_levels:
+                if fill_contours:
+                    ax_2d.contourf(
+                        xg,
+                        yg,
+                        density,
+                        levels=c_levels + [float(np.max(density))],
+                        cmap=_alpha_cmap(color, max_alpha=0.5),
+                    )
+                ax_2d.contour(
+                    xg, yg, density, levels=c_levels, colors=[color], linewidths=1.5
+                )
 
-        if "triangle" in self.plottype:
-            # set KDE informaiton
-            kwargs.update(
-                {
-                    "kde_2d": Bounded_2d_kde,
-                    "kde_2d_kwargs": {
-                        "xlow": lows[0],
-                        "xhigh": highs[0],
-                        "ylow": lows[1],
-                        "yhigh": highs[1],
-                    },
-                    "kde": bounded_1d_kde,
-                }
-            )
+            if ax_x is not None and ax_y is not None:
+                xk, px_kde = self._eval_1d_kde(x, low=xlow, high=xhigh, method=xmethod)
+                yk, py_kde = self._eval_1d_kde(y, low=ylow, high=yhigh, method=ymethod)
 
-            kwargs["kde_kwargs"] = {
-                "x_axis": {"xlow": lows[0], "xhigh": highs[0], "method": methods[0]},
-                "y_axis": {"xlow": lows[1], "xhigh": highs[1], "method": methods[1]},
-            }
+                ax_x.plot(xk, px_kde, color=color, lw=kde_lw)
+                ax_x.fill_between(xk, 0.0, px_kde, color=color, alpha=0.25)
 
-        args = [
-            [samps[self.parameters[0]].values for samps in self._samples.values()],
-            [samps[self.parameters[1]].values for samps in self._samples.values()],
-        ]
+                ax_y.plot(py_kde, yk, color=color, lw=kde_lw)
+                ax_y.fill_betweenx(yk, 0.0, py_kde, color=color, alpha=0.25)
 
-        if "xlabel" not in kwargs:
-            kwargs["xlabel"] = self.latex_labels[self.parameters[0]]
-        if "ylabel" not in kwargs:
-            kwargs["ylabel"] = self.latex_labels[self.parameters[1]]
+                if plot_percentile:
+                    for qv in np.quantile(x, [0.05, 0.95]):
+                        ax_x.axvline(qv, color=color, ls="--", lw=1.0)
+                    for qv in np.quantile(y, [0.05, 0.95]):
+                        ax_y.axhline(qv, color=color, ls="--", lw=1.0)
 
-        if "labels" not in kwargs and len(self.results) > 1:
-            kwargs["labels"] = list(self._samples.keys())
+        xlabel = kwargs.get("xlabel", self.latex_labels[p0])
+        ylabel = kwargs.get("ylabel", self.latex_labels[p1])
 
-        # set injection parameter values
-        if self.injection_parameters is not None:
-            if (
-                self.injection_parameters[self.parameters[0]] is not None
-                and self.injection_parameters[self.parameters[1]] is not None
-            ):
-                kwargname = "truths" if self.plottype == "corner" else "truth"
-                kwargs[kwargname] = [
-                    self.injection_parameters[self.parameters[0]]
-                    - self.parameter_offsets[self.parameters[0]],
-                    self.injection_parameters[self.parameters[1]]
-                    - self.parameter_offsets[self.parameters[1]],
-                ]
+        if self.plottype == "contour":
+            ax_2d.set_xlabel(xlabel)
+            ax_2d.set_ylabel(ylabel)
+        elif self.plottype == "triangle":
+            ax_2d.set_xlabel(xlabel)
+            ax_2d.set_ylabel(ylabel)
+            ax_x.set_xlim(ax_2d.get_xlim())
+            ax_y.set_ylim(ax_2d.get_ylim())
+            ax_x.set_ylim(bottom=0.0)
+            ax_y.set_xlim(left=0.0)
+        else:
+            ax_x.set_xlabel(xlabel)
+            ax_y.set_ylabel(ylabel)
+            ax_x.set_xlim(ax_2d.get_xlim())
+            ax_y.set_ylim(ax_2d.get_ylim())
+            ax_x.set_ylim(bottom=0.0)
+            ax_y.set_xlim(left=0.0)
 
-        # create plot
-        with DisableLogger():
-            fig = plotfunc(*args, **kwargs)
+        if kwargs.get("grid", False):
+            ax_2d.grid(True, alpha=0.35)
 
-        return fig
+        self._draw_2d_truths(out, truth_color=kwargs.get("injection_color", "k"))
+
+        if len(self._samples) > 1 and len(self._grids) == 0:
+            handles = [
+                Line2D([], [], color=c, lw=1.5, label=lbl)
+                for lbl, c in self._sample_colors.items()
+            ]
+            ax_2d.legend(handles=handles, frameon=False, loc="best")
+
+        return out
 
     def _2d_plot_grid(self, **kwargs):
         """
-        Create 2D plot from posterior grids.
+        Create 2D plots (``contour``, ``triangle``, or ``reverse_triangle``)
+        from posterior grids.
         """
 
-        origkwargs = kwargs.copy()
-        colors = kwargs.pop("colors")
+        p0, p1 = self.parameters[0], self.parameters[1]
+        colors = kwargs.get("colors", list(self._grid_colors.values()))
+        shading = kwargs.get("shading", "gouraud")
+        levels = kwargs.get("levels", None)
+        zorder = kwargs.get("zorder", -10)
+        user_cmap = kwargs.get("cmap", None)
 
-        # add no grid by default
-        if "grid" not in kwargs:
-            kwargs["grid"] = False
+        existing = kwargs.get("fig", None)
+        existingfig = existing is not None
+        out = (
+            existing
+            if existingfig
+            else self._create_2d_axes(
+                kwargs.get("figsize"),
+                constrained_layout=kwargs.get("constrained_layout", True),
+            )
+        )
 
-        if "shading" not in kwargs:
-            kwargs["shading"] = "gouraud"
-
-        if "levels" not in kwargs:
-            kwargs["levels"] = None
-
-        existingfig = False
         if self.plottype == "contour":
-            from pesummary.core.plots.publication import (
-                analytic_twod_contour_plot as plotfunc,
+            ax_2d = out.gca()
+            ax_x = None
+            ax_y = None
+        elif self.plottype == "triangle":
+            _, ax_x, ax_2d, ax_y = out
+        else:
+            _, ax_y, ax_2d, ax_x = out
+
+        for (label, grid), color in zip(self._grids.items(), colors):
+            x = grid[0].sample_points[p0]
+            y = grid[0].sample_points[p1]
+            density = np.exp(
+                grid[0].marginalize_ln_posterior(not_parameters=self.parameters)
+                - grid[1]
             )
 
-            if "fig" in kwargs:
-                ax = kwargs["fig"].gca()
-                kwargs["ax"] = ax
-                existingfig = True
-        elif "triangle" in self.plottype:
-            if self.plottype == "triangle":
-                from pesummary.core.plots.publication import (
-                    analytic_triangle_plot as plotfunc,
+            # transpose density to shape (len(y), len(x)) when p0 precedes p1
+            p1idx = grid[0].parameter_names.index(p0)
+            p2idx = grid[0].parameter_names.index(p1)
+            if p1idx < p2idx:
+                density = density.T
+
+            cmap_obj = _alpha_cmap(color, cmap_name=user_cmap)
+            ax_2d.pcolormesh(
+                x, y, density, cmap=cmap_obj, shading=shading, zorder=zorder
+            )
+
+            if levels is not None:
+                c_levels = _credible_contour_levels(density, levels)
+                if c_levels:
+                    ax_2d.contour(
+                        x, y, density, levels=c_levels, colors=[color], linewidths=1.5
+                    )
+
+            if ax_x is not None and ax_y is not None:
+                px_pdf = np.exp(
+                    grid[0].marginalize_ln_posterior(not_parameters=p0) - grid[1]
                 )
+                py_pdf = np.exp(
+                    grid[0].marginalize_ln_posterior(not_parameters=p1) - grid[1]
+                )
+                ax_x.plot(x, px_pdf, color=color, lw=1.5)
+                ax_y.plot(py_pdf, y, color=color, lw=1.5)
+
+        xlabel = kwargs.get("xlabel", self.latex_labels[p0])
+        ylabel = kwargs.get("ylabel", self.latex_labels[p1])
+
+        if not existingfig:
+            if self.plottype == "contour":
+                ax_2d.set_xlabel(xlabel)
+                ax_2d.set_ylabel(ylabel)
+            elif self.plottype == "triangle":
+                ax_2d.set_xlabel(xlabel)
+                ax_2d.set_ylabel(ylabel)
+                ax_x.set_xlim(ax_2d.get_xlim())
+                ax_y.set_ylim(ax_2d.get_ylim())
+                ax_x.set_ylim(bottom=0.0)
+                ax_y.set_xlim(left=0.0)
             else:
-                from pesummary.core.plots.publication import (
-                    analytic_reverse_triangle_plot as plotfunc,
-                )
+                ax_x.set_xlabel(xlabel)
+                ax_y.set_ylabel(ylabel)
+                ax_x.set_xlim(ax_2d.get_xlim())
+                ax_y.set_ylim(ax_2d.get_ylim())
+                ax_x.set_ylim(bottom=0.0)
+                ax_y.set_xlim(left=0.0)
 
-            # get existing figure
-            kwargs["existing_figure"] = kwargs.pop("fig", None)
-            if kwargs["existing_figure"] is not None:
-                existingfig = True
+            self._draw_2d_truths(out, truth_color=kwargs.get("injection_color", "k"))
+        elif ax_x is not None and ax_y is not None:
+            Plot._rescale_marginal_lim(ax_x, axis="y")
+            Plot._rescale_marginal_lim(ax_y, axis="x")
 
-        for i, (label, grid) in enumerate(self._grids.items()):
-            kwargs["level_kwargs"] = {
-                "colors": [colors[i]]
-            }  # set colour via level_kwargs
-            kwargs["label"] = label
-
-            if colors[i] in COLOR_MAP and "cmap" not in kwargs:
-                kwargs["cmap"] = COLOR_MAP[colors[i]]
-
-            if "zorder" not in kwargs:
-                kwargs["zorder"] = -10  # try and plot 2D plot first
+        if len(self.results) > 1:
+            handles = [
+                Line2D([], [], color=c, lw=1.5, label=lbl)
+                for lbl, c in self._sample_colors.items()
+            ]
+            handler_map = {}
 
             if self.plottype == "contour":
-                args = [
-                    grid[0].sample_points[self.parameters[0]],
-                    grid[0].sample_points[self.parameters[1]],
-                    np.exp(
-                        grid[0].marginalize_ln_posterior(not_parameters=self.parameters)
-                        - grid[1]
-                    ),
-                ]
+                for lbl, c in self._grid_colors.items():
+                    cmap_name = COLOR_MAP.get(c, user_cmap or "viridis")
+                    rect = Rectangle((0, 0), 1, 1, label=lbl)
+                    handles.append(rect)
+                    handler_map[rect] = HandlerColormap(cmap_name)
             else:
-                args = [
-                    grid[0].sample_points[self.parameters[0]],
-                    grid[0].sample_points[self.parameters[1]],
-                    np.exp(
-                        grid[0].marginalize_ln_posterior(
-                            not_parameters=self.parameters[0]
-                        )
-                        - grid[1]
-                    ),
-                    np.exp(
-                        grid[0].marginalize_ln_posterior(
-                            not_parameters=self.parameters[1]
-                        )
-                        - grid[1]
-                    ),
-                    np.exp(
-                        grid[0].marginalize_ln_posterior(not_parameters=self.parameters)
-                        - grid[1]
-                    ),
-                ]
+                for lbl, c in self._grid_colors.items():
+                    handles.append(Line2D([], [], color=c, lw=1.5, label=lbl))
 
-            # set orientation of the 2D grid
-            p1idx = grid[0].parameter_names.index(self.parameters[0])
-            p2idx = grid[0].parameter_names.index(self.parameters[1])
-            if p1idx < p2idx:
-                # transpose density
-                args[-1] = args[-1].T
+            ax_2d.legend(
+                handles=handles,
+                handler_map=handler_map or None,
+                frameon=False,
+                loc="best",
+            )
 
-            with DisableLogger():
-                fig = plotfunc(*args, **kwargs)
-
-        # update the legend
-        if (existingfig or len(self._grids) > 1) and (
-            "triangle" in self.plottype or "contour" == self.plottype
-        ):
-            from matplotlib.lines import Line2D
-
-            if "triangle" in self.plottype:
-                legax = fig[3] if self.plottype == "triangle" else fig[1]
-            else:
-                legax = fig.gca()
-            curhandles, labels = legax.get_legend_handles_labels()
-            handles = []
-            for handle, label in zip(curhandles, labels):
-                # switch any Patches labels to Line2D objects
-                legcolor = (
-                    handle.get_color()
-                    if isinstance(handle, Line2D)
-                    else handle.get_edgecolor()
-                )
-                handles.append(Line2D([], [], color=legcolor, label=label))
-
-            # axis to output legend
-            if "triangle" in self.plottype:
-                # add any additional labels from grid
-                kdeax = fig[1]
-                for i, label in enumerate(self._grids):
-                    for line in kdeax.get_lines():
-                        linecolor = line.get_color()
-                        # test that colours are the same
-                        if linecolor == colors[i]:
-                            handles.append(Line2D([], [], color=linecolor, label=label))
-                            break
-                    fig[2].legend(handles=handles, frameon=False, loc="best")
-            else:
-                leghandlemaps = legax.get_legend().get_legend_handler_map()
-
-                for i, (label, grid) in enumerate(self._grids.items()):
-                    if colors[i] in COLOR_MAP:
-                        cmap = COLOR_MAP[colors[i]]
-                    else:
-                        cmap = kwargs.get("cmap", "viridis")
-
-                    handles.append(Rectangle((0, 0), 1, 1, label=label))
-                    leghandlemaps[handles[-1]] = HandlerColormap(cmap)
-
-                # re-draw legend
-                legax.legend(
-                    handles=handles,
-                    handler_map=leghandlemaps,
-                    frameon=False,
-                    loc="best",
-                )
-
-        kwargs = origkwargs
-
-        return fig
+        return out
 
     def _nd_plot_samples(self, **kwargs):
         """
-        Create ND (where N > 2) plots from posterior samples.
+        Create 2D or ND corner plots from posterior samples using :func:`corner.corner`.
         """
 
-        from pesummary.core.plots.plot import _make_comparison_corner_plot as plotfunc
-
         plotkwargs = kwargs.copy()
+        colors = plotkwargs.pop("colors", list(self._sample_colors.values()))
+        latex_labels = plotkwargs.pop("latex_labels", self.latex_labels)
+        plot_percentile = plotkwargs.pop("plot_percentile", False)
+        constrained_layout = plotkwargs.pop("constrained_layout", True)
+        plotkwargs.pop("grid2d", None)
+        inj_color = plotkwargs.pop("injection_color", None)
+        plotkwargs.setdefault(
+            "use_math_text", bool(plt.rcParams["axes.formatter.use_mathtext"])
+        )
 
-        args = [self._samples]
-        plotkwargs["corner_parameters"] = self.parameters
-        if "latex_labels" not in kwargs:
-            plotkwargs["latex_labels"] = self.latex_labels
-
-        if "plot_percentile" not in kwargs:
-            plotkwargs["plot_percentile"] = False
-
-        outside_defaults = [False for _ in range(self._num_parameters)]
-
-        # get values for each parameter to set figure axes extents
+        # determine axis extents across all sample sets for each parameter
         extents = plotkwargs.pop("range", plotkwargs.pop("extent", {}))
         if isinstance(extents, (list, tuple)):
             if len(extents) != self._num_parameters:
                 raise ValueError(
                     f"Range list must have length equal to the number of parameters ({self._num_parameters})"
                 )
+            extents = [list(r) for r in extents]
         elif isinstance(extents, dict):
             ranges = []
-
-            for i, param in enumerate(self.parameters):
+            for param in self.parameters:
                 if param not in extents:
-                    # use extent of the data
-                    ranges.append(
-                        [
-                            np.min(
-                                [samps[param].min() for samps in self._samples.values()]
-                            ),
-                            np.max(
-                                [samps[param].max() for samps in self._samples.values()]
-                            ),
-                        ]
+                    lo = float(
+                        np.min([samps[param].min() for samps in self._samples.values()])
                     )
+                    hi = float(
+                        np.max([samps[param].max() for samps in self._samples.values()])
+                    )
+                    if lo == hi:
+                        lo, hi = lo - 0.5, hi + 0.5
+                    ranges.append([lo, hi])
                 else:
-                    ranges.append(extents[param])
-
-                if param in DEFAULT_BOUNDS and (
-                    ranges[-1][0] < DEFAULT_BOUNDS[param].get("low", -np.inf)
-                    or ranges[-1][1] > DEFAULT_BOUNDS[param].get("high", np.inf)
-                ):
-                    outside_defaults[i] = True
-
+                    ranges.append(list(extents[param]))
             extents = ranges
 
-        # set density=True for 1d histograms
-        plotkwargs.setdefault("hist_kwargs", {})
-        plotkwargs["hist_kwargs"].setdefault("density", True)
+        base_hist_kwargs = plotkwargs.pop("hist_kwargs", {}).copy()
+        base_hist_kwargs.setdefault("density", True)
 
-        # default to not show quantile lines
-        plotkwargs.setdefault("quantiles", None)
+        quantiles = plotkwargs.pop(
+            "quantiles", [0.05, 0.95] if plot_percentile else None
+        )
+        truth_color = plotkwargs.pop(
+            "truth_color", inj_color if inj_color is not None else "k"
+        )
+        bins = plotkwargs.pop("bins", 50)
+        smooth = plotkwargs.pop("smooth", 0.9)
+        levels = plotkwargs.pop(
+            "levels", (1.0 - np.exp(-0.5), 1.0 - np.exp(-2.0), 1.0 - np.exp(-4.5))
+        )
+        fill_contours = plotkwargs.pop("fill_contours", True)
+        plot_density = plotkwargs.pop("plot_density", False)
+        plot_datapoints = plotkwargs.pop("plot_datapoints", True)
+        show_titles = plotkwargs.pop("show_titles", False)
+        labels = plotkwargs.pop("labels", [latex_labels[p] for p in self.parameters])
+        label_kwargs = plotkwargs.pop("label_kwargs", {"fontsize": 16})
 
-        # set default injection line color
-        plotkwargs.setdefault("truth_color", "k")
+        truths = plotkwargs.pop("truths", None)
+        if self.injection_parameters is not None and truths is None:
+            cand = [self._get_truth_value(p) for p in self.parameters]
+            if any(v is not None for v in cand):
+                truths = cand
 
-        # set injection parameter values
-        if self.injection_parameters is not None:
-            injpars = [
-                self.injection_parameters[p] - self.parameter_offsets[p]
-                for p in self.parameters
-                if self.injection_parameters[p] is not None
-            ]
-            if len(injpars) == self._num_parameters:
-                plotkwargs["truths"] = injpars
+        fig = plotkwargs.pop("fig", None)
+        n_sets = len(self._samples)
 
-        # create plot
-        with DisableLogger():
-            fig = plotfunc(*args, **plotkwargs)
+        for i, (_, df) in enumerate(self._samples.items()):
+            xs = np.column_stack(
+                [np.asarray(df[p], dtype=float) for p in self.parameters]
+            )
+            hkw = base_hist_kwargs.copy()
+            hkw["color"] = colors[i]
+
+            ckw = {
+                "bins": bins,
+                "range": extents if extents else None,
+                "smooth": smooth,
+                "labels": labels,
+                "label_kwargs": label_kwargs,
+                "show_titles": show_titles,
+                "levels": levels,
+                "fill_contours": fill_contours,
+                "plot_density": plot_density,
+                "plot_datapoints": plot_datapoints,
+                "color": colors[i],
+                "hist_kwargs": hkw,
+                "quantiles": quantiles if quantiles is not None else [],
+                "truth_color": truth_color,
+                "truths": truths if i == n_sets - 1 else None,
+                **plotkwargs,
+            }
+            if fig is not None:
+                ckw["fig"] = fig
+
+            fig = corner.corner(xs, **ckw)
+
+        _make_closeable(fig)
 
         if extents:
             ax = np.array(fig.get_axes()).reshape(
@@ -1246,71 +1774,63 @@ class Plot:
             )
             for i in range(self._num_parameters):
                 for j in range(self._num_parameters):
-                    # set x-axis limits
                     _set_axes_limits(
                         ax[j, i],
                         self.parameters[i],
                         axis="x",
-                        lims=extents[i],
+                        lims=list(extents[i]),
                         no_default=self._outside_bounds[self.parameters[i]],
                     )
 
                     if i != j:
-                        # set y-axis limits
                         _set_axes_limits(
                             ax[i, j],
                             self.parameters[i],
                             axis="y",
-                            lims=extents[i],
+                            lims=list(extents[i]),
                             no_default=self._outside_bounds[self.parameters[i]],
                         )
 
-                # set y-axis limits for diagonal plots
                 if len(self.results) > 1:
-                    # get max y-value over all histograms
-                    yvalues = []
-                    for c in ax[i, i].get_children():
-                        if isinstance(c, Polygon):
-                            ydata = c.get_xy()[:, 1]
-                            yvalues.append(ydata.max())
+                    Plot._rescale_marginal_lim(ax[i, i], axis="y")
 
-                    # set the y upper limit to 10% more that the max value over
-                    # all the histograms
-                    ax[i, i].set_ylim(top=1.1 * np.max(yvalues))
+        if constrained_layout:
+            if hasattr(fig, "set_layout_engine"):
+                fig.set_layout_engine("constrained")
+                engine = fig.get_layout_engine()
+                if engine is not None:
+                    engine.set(w_pad=0.02, h_pad=0.02, hspace=0.02, wspace=0.02)
+            else:
+                fig.set_constrained_layout(True)
 
-        # turn frame off on legend
-        fig.legends[0].set_frame_on(False)
+        if len(self.results) > 1:
+            handles = [
+                Line2D([], [], color=c, lw=1.5, label=lbl)
+                for lbl, c in self._sample_colors.items()
+            ]
+            leg = fig.legend(handles=handles, frameon=False, loc="upper right")
+            leg.set_in_layout(False)
 
         return fig
 
     def _nd_plot_grid(self, **kwargs):
         """
-        Create ND (where N > 2) plots from posterior grids. These can only be
-        added to existing corner plot figure axes.
+        Create ND corner overlays from posterior grids onto an existing corner plot.
         """
 
-        from matplotlib.lines import Line2D
-        from pesummary.core.plots.publication import pcolormesh
-
-        # only add to corner plot if plotting on an existing figure
-        if "fig" not in kwargs:
+        if "fig" not in kwargs or kwargs["fig"] is None:
             raise TypeError(
                 "Can only add Grid results to an existing corner plot showing samples"
             )
 
-        colors = kwargs.pop("colors")
-
-        fig = kwargs.pop("fig")
+        colors = kwargs.pop("colors", list(self._grid_colors.values()))
+        fig = _make_closeable(kwargs.pop("fig"))
         ax = fig.axes
 
         quantiles = kwargs.pop("quantiles", None)
         grid2d = kwargs.pop("grid2d", False)
 
         for i, (label, grid) in enumerate(self._grids.items()):
-            plotkwargs = {}
-            plotkwargs["color"] = colors[i]
-            plotkwargs["label"] = label
-
             axidx = 0
             for j, param in enumerate(self.parameters):
                 x = grid[0].sample_points[param]
@@ -1318,26 +1838,22 @@ class Plot:
                     grid[0].marginalize_ln_posterior(not_parameters=param) - grid[1]
                 )
 
-                ax[axidx].plot(x, pdf, **plotkwargs)
+                ax[axidx].plot(x, pdf, color=colors[i], lw=1.5, label=label)
+                Plot._rescale_marginal_lim(ax[axidx], axis="y")
 
                 if quantiles is not None:
-                    low, high = self._credible_interval_grid(
+                    bounds = self._credible_interval_grid(
                         grid[0], param, interval=quantiles
                     )
-                    ax[axidx].axvline(low, color=colors[i], ls="--")
-                    ax[axidx].axvline(high, color=colors[i], ls="--")
+                    for bval in np.atleast_1d(bounds):
+                        ax[axidx].axvline(bval, color=colors[i], ls="--")
 
-                # plot 2D posteriors
                 if grid2d:
-                    meshkwargs = {}
-                    meshkwargs["zorder"] = kwargs.get("zorder", -10)
-                    meshkwargs["shading"] = kwargs.get("shading", "gouraud")
-
-                    if "cmap" not in kwargs:
-                        if colors[i] in COLOR_MAP:
-                            meshkwargs["cmap"] = COLOR_MAP[colors[i]]
-                    else:
-                        meshkwargs["cmap"] = kwargs["cmap"]
+                    zorder = kwargs.get("zorder", -10)
+                    shading = kwargs.get("shading", "gouraud")
+                    cmap_obj = _alpha_cmap(
+                        colors[i], cmap_name=kwargs.get("cmap", None)
+                    )
 
                     for k in range(j + 1, self._num_parameters):
                         y = grid[0].sample_points[self.parameters[k]]
@@ -1348,44 +1864,39 @@ class Plot:
                             - grid[1]
                         )
 
-                        # set orientation of the 2D grid
                         p1idx = grid[0].parameter_names.index(param)
                         p2idx = grid[0].parameter_names.index(self.parameters[k])
                         if p1idx < p2idx:
-                            # transpose density
                             density = density.T
 
                         axyidx = axidx + (k - j) * self._num_parameters
-                        pcolormesh(x, y, density, ax=ax[axyidx], **meshkwargs)
+                        ax[axyidx].pcolormesh(
+                            x,
+                            y,
+                            density,
+                            cmap=cmap_obj,
+                            shading=shading,
+                            zorder=zorder,
+                        )
 
                 axidx += self._num_parameters + 1
 
-        # update the legend
-        handles = []
-        try:
-            leg_handles = fig.legends[0].legend_handles
-        except AttributeError:  # matplotlib < 3.7.0
-            leg_handles = fig.legends[0].legendHandles
+        # replace figure legend with combined sample and grid entries
+        for leg in list(fig.legends):
+            try:
+                leg.remove()
+            except Exception:
+                pass
+        fig.legends.clear()
 
-        for legtext, leghandle in zip(fig.legends[0].texts, leg_handles):
-            label = legtext.get_text()
-            legcolor = leghandle.get_color()
-
-            handles.append(Line2D([], [], color=legcolor, label=label))
-
-        for i, label in enumerate(self._grids):
-            for line in ax[0].get_lines():
-                linecolor = line.get_color()
-                # test that colours are the same
-                if linecolor == colors[i]:
-                    handles.append(Line2D([], [], color=linecolor, label=label))
-                    break
-
-        # remove original legend
-        fig.legends = []
-
-        # re-add legend
-        fig.legend(handles=handles, frameon=False, loc="upper right")
+        if len(self.results) > 1:
+            all_colors = {**self._sample_colors, **self._grid_colors}
+            handles = [
+                Line2D([], [], color=c, lw=1.5, label=lbl)
+                for lbl, c in all_colors.items()
+            ]
+            leg = fig.legend(handles=handles, frameon=False, loc="upper right")
+            leg.set_in_layout(False)
 
         return fig
 
@@ -1432,13 +1943,11 @@ class Plot:
         :class:`~bilby.core.grid.Grid` object.
         """
 
-        from pesummary.utils.credible_interval import weighted_credible_interval
-
         margpost = grid.marginalize_posterior(not_parameters=parameter)
-        intervals = weighted_credible_interval(
+        intervals = _weighted_credible_interval(
             grid.sample_points[parameter],
             weights=margpost,
-            percentile=[100 * val for val in interval],
+            quantiles=interval,
         )
 
         return intervals[0] if len(interval) == 1 else intervals
@@ -1474,34 +1983,23 @@ def _set_axes_limits(ax, parameter, axis="x", lims=None, no_default: bool = Fals
 
     if lims is None:
         lims = list(ax.get_xlim()) if axis == "x" else list(ax.get_ylim())
+    else:
+        lims = list(lims)
 
     if parameter in DEFAULT_BOUNDS and not no_default:
         if "low" in DEFAULT_BOUNDS[parameter]:
             low = DEFAULT_BOUNDS[parameter]["low"]
             if lims[0] < low:
-                lims[0] = DEFAULT_BOUNDS[parameter]["low"]
+                lims[0] = low
         if "high" in DEFAULT_BOUNDS[parameter]:
             high = DEFAULT_BOUNDS[parameter]["high"]
             if lims[1] > high:
-                lims[1] = DEFAULT_BOUNDS[parameter]["high"]
+                lims[1] = high
 
     if axis == "x":
         ax.set_xlim(lims)
     else:
         ax.set_ylim(lims)
-
-
-class DisableLogger:
-    """
-    Context manager class to disable logging propagated from PESummary.
-    See https://stackoverflow.com/a/20251235/1862861.
-    """
-
-    def __enter__(self):
-        logging.disable(logging.CRITICAL)
-
-    def __exit__(self, exit_type, exit_value, exit_traceback):
-        logging.disable(logging.NOTSET)
 
 
 class HandlerColormap(HandlerBase):
@@ -1511,10 +2009,8 @@ class HandlerColormap(HandlerBase):
     """
 
     def __init__(self, cmap, num_stripes=16, **kw):
-        from matplotlib.cm import get_cmap
-
-        HandlerBase.__init__(self, **kw)
-        self.cmap = get_cmap(cmap)
+        super().__init__(**kw)
+        self.cmap = plt.get_cmap(cmap)
         self.num_stripes = num_stripes
 
     def create_artists(

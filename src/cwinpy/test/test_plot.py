@@ -12,7 +12,7 @@ from bilby.core.result import Result, read_in_result
 from matplotlib.figure import Figure
 
 from cwinpy import PulsarParameters
-from cwinpy.plot import DEFAULT_BOUNDS, Plot
+from cwinpy.plot import DEFAULT_BOUNDS, Bounded1DKDE, Bounded2DKDE, Plot
 
 
 class TestPlotting(object):
@@ -383,3 +383,50 @@ class TestPlotting(object):
         for label in self.allresults:
             assert isinstance(uls[label], float)
             assert uls[label] > 0.0
+
+    def test_bounded_kdes_and_grid_only_plots(self):
+        """
+        Test bounded 1D/2D KDE helpers and Grid-only 1D/2D plotting.
+        """
+
+        rng = np.random.default_rng(1234)
+
+        # reflection bounded 1D KDE on [0, 1]
+        s1 = rng.uniform(0.0, 1.0, size=500)
+        kde_refl = Bounded1DKDE(s1, xlow=0.0, xhigh=1.0, method="Reflection")
+        xg = np.linspace(-0.2, 1.2, 200)
+        yg = kde_refl(xg)
+        assert np.all(yg[(xg < 0.0) | (xg > 1.0)] == 0.0)
+        assert np.all(yg[(xg >= 0.0) & (xg <= 1.0)] > 0.0)
+        assert np.isclose(np.trapezoid(yg, xg), 1.0, atol=5e-2)
+
+        # transform bounded 1D KDE on [0, pi]
+        s_iota = np.arccos(rng.uniform(-1.0, 1.0, size=800))
+        kde_tr = Bounded1DKDE(s_iota, xlow=0.0, xhigh=np.pi, method="Transform")
+        xi = np.linspace(0.0, np.pi, 300)
+        yi = kde_tr(xi)
+        assert yi[0] == 0.0 and yi[-1] == 0.0
+        assert np.isclose(np.trapezoid(yi, xi), 1.0, atol=5e-2)
+
+        with pytest.raises(ValueError):
+            _ = Bounded1DKDE(s1, xlow=0.0, method="Unknown")
+
+        # reflection bounded 2D KDE on [0, 1] x [-1, 1]
+        s2 = np.vstack((rng.uniform(0.0, 1.0, 400), rng.uniform(-1.0, 1.0, 400)))
+        kde_2d = Bounded2DKDE(s2, xlow=0.0, xhigh=1.0, ylow=-1.0, yhigh=1.0)
+        assert kde_2d(np.array([-0.1, 0.0]))[0] == 0.0
+        assert kde_2d(np.array([0.5, 0.0]))[0] > 0.0
+
+        # Grid-only 1D and 2D plots
+        for ptype, params, naxes in [
+            ("kde", "h0", 1),
+            ("contour", ["h0", "cosiota"], 1),
+            ("triangle", ["h0", "cosiota"], 4),
+            ("reverse_triangle", ["h0", "cosiota"], 4),
+        ]:
+            gplot = Plot(self.grid, parameters=params, plottype=ptype)
+            fig = gplot.plot()
+            assert isinstance(fig, Figure)
+            assert len(fig.axes) == naxes
+            fig.clf()
+            fig.close()

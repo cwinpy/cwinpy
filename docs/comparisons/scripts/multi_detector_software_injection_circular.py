@@ -224,7 +224,7 @@ grunner = pe(
     outdir=outdir,
     label=label,
     grid=True,
-    grid_kwargs={"grid_size": grid_size},
+    grid_kwargs={"grid_size": grid_size, "save": True},
 )
 
 grid = grunner.grid
