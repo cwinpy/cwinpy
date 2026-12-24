@@ -697,10 +697,9 @@ If you have run the ``cwinpy_knope_pipeline``, it will generate a version of the
 :ref:`configuration file<Configuration file>` within the analysis directory called
 ``knope_pipeline_config.ini``. After the analysis is complete, i.e., the HTCondor DAG has
 successfully run, this configuration file can be used as an input for generating a set of results
-pages. These pages (based on `PESummary <https://docs.ligo.org/lscsoft/pesummary/>`_ [5]_) will
-display summary tables and plots of the results for all sources, e.g., upper limits on the
-gravitational-wave amplitude, as well as pages with information and posterior plots for each
-individual pulsar.
+pages. These pages will display summary tables and plots of the results for all sources, e.g.,
+upper limits on the gravitational-wave amplitude, as well as pages with information and posterior
+plots for each individual pulsar.
 
 These pages can be generated using the ``cwinpy_generate_summary_pages`` command line interface
 script or the :func:`~cwinpy.pe.summary.generate_summary_pages` API, which give control over what
@@ -760,5 +759,3 @@ Knope references
    *MNRAS*, **498**, 3138-3152 (2020)
 .. [4] `J. Palfreyman <https://ui.adsabs.harvard.edu/abs/2016ATel.9847....1P/abstract>`_,
    *Astron. Telegram*, **9847** (2016)
-.. [5] `C. Hoy & V. Raymond <https://ui.adsabs.harvard.edu/abs/2021SoftX..1500765H/abstract>`_,
-   *SoftwareX*, **15**, 100765 (2021)
