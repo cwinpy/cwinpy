@@ -39,6 +39,7 @@ from ..utils import (
     get_psr_name,
     initialise_ephemeris,
     is_par_file,
+    tempopulsar_wrapper,
     times_to_gps_vector,
 )
 from .fastheterodyne import fast_filter_and_downsample, fast_heterodyne
@@ -2542,8 +2543,6 @@ class Heterodyne:
         # check for libstempo
         if usetempo2:
             if check_for_tempo2():
-                from ..signal import tempopulsar_wrapper
-
                 self._usetempo2 = True
                 self._tempopulsar = tempopulsar_wrapper
             else:

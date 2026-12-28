@@ -11,6 +11,7 @@ from copy import deepcopy
 from functools import reduce
 from math import gcd
 from pathlib import Path
+from tempfile import mkstemp
 
 import appdirs
 import lalpulsar
@@ -583,6 +584,56 @@ def check_for_tempo2():
         hastempo2 = False
 
     return hastempo2
+
+
+def tempopulsar_wrapper(**kwargs):
+    """
+    Create a :class:`libstempo.tempopulsar` object with atmospheric refraction
+    and solar-wind delays disabled via a temporary ``.par`` file.
+    """
+
+    if not check_for_tempo2():
+        return None
+
+    if (parfile := kwargs.pop("parfile", None)) is None:
+        raise ValueError("No par file has been given")
+
+    from libstempo import tempopulsar
+
+    # read lines from PulsarParameters or file path
+    if isinstance(parfile, PulsarParameters):
+        lines = parfile.pp_to_str().splitlines(keepends=True)
+    elif isinstance(parfile, (str, os.PathLike)):
+        with open(parfile, "r", encoding="utf-8") as fpin:
+            lines = fpin.readlines()
+    else:
+        raise TypeError("parfile must be a path or PulsarParameters object")
+
+    fd, tmppath = mkstemp(suffix=".par", text=True)
+
+    try:
+        # write temporary .par file with troposphere and solar wind disabled
+        with os.fdopen(fd, "w", encoding="utf-8") as fpout:
+            for line in lines:
+                tokens = line.split()
+                if tokens and tokens[0].upper() in (
+                    "CORRECT_TROPOSPHERE",
+                    "NE_SW",
+                    "NE_SW1",
+                    "NE_SW2",
+                ):
+                    continue
+                fpout.write(line if line.endswith("\n") else f"{line}\n")
+
+            fpout.write("CORRECT_TROPOSPHERE N\n")
+            fpout.write("NE_SW 0\n")
+
+        tpsr = tempopulsar(parfile=tmppath, **kwargs)
+    finally:
+        if os.path.exists(tmppath):
+            os.remove(tmppath)
+
+    return tpsr
 
 
 def relative_topdir(
