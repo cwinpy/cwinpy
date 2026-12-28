@@ -7,7 +7,6 @@ import inspect
 import os
 import re
 import signal
-import sys
 import tempfile
 import warnings
 from pathlib import Path
@@ -1909,7 +1908,7 @@ class Heterodyne:
                             if self.detector not in TEMPO2_GW_ALIASES:
                                 raise KeyError("Detector is not available in TEMPO2")
 
-                            with MuteStream(stream=sys.stdout):
+                            with MuteStream(tempo2=True):
                                 tempopsr = self._tempopulsar(
                                     parfile=self._pulsars[pulsar],
                                     toas=gpstimesint,

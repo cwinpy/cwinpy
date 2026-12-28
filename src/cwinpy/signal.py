@@ -1,12 +1,11 @@
 import math
 import os
-import sys
 from copy import deepcopy
 
 import lal
 import lalpulsar
 import numpy as np
-from astropy.Time import Time
+from astropy.time import Time
 from packaging.version import Version
 
 from .heterodyne.fastheterodyne import fast_heterodyne
@@ -585,37 +584,39 @@ class HeterodynedCWSimulator(object):
                 self._phasediff = -phase.data.astype(float)
 
             if self.usetempo2:
-                # use TEMPO2 for phase calculation
-                # maximum number of obsverations that can be used at once (see tempo2.h)
-                MAX_OBS_VAL = 20000
+                with MuteStream(tempo2=True):
+                    # use TEMPO2 for phase calculation
+                    # maximum number of obsverations that can be used at once (see tempo2.h)
+                    MAX_OBS_VAL = 20000
 
-                # convert times to MJD once and cache
-                if self.__mjdtimes is None:
-                    self.__mjdtimes = Time(self.times, format="gps", scale="utc").mjd
+                    # convert times to MJD once and cache
+                    if self.__mjdtimes is None:
+                        self.__mjdtimes = Time(
+                            self.times, format="gps", scale="utc"
+                        ).mjd
 
-                toaerr = 1e-15  # add tiny error value to stop errors
-                need_pulsenum = phase_only and newpar is None
-                compute_orig = self.__tempo2_phaseorig is None or (
-                    need_pulsenum and self.ref_freq is None
-                )
-
-                if compute_orig:
-                    resorig = np.zeros_like(self.times)
-                    phaseorig = np.zeros_like(self.times)
-                else:
-                    phaseorig = self.__tempo2_phaseorig
-
-                phasenew = np.zeros_like(self.times)
-                phasenum0 = None
-
-                # calculate MAX_OBS_VAL chunks at a time, so as not to run out
-                # of memory
-                for sidx in range(0, len(self.times), MAX_OBS_VAL):
-                    eidx = min(len(self.times), sidx + MAX_OBS_VAL)
+                    toaerr = 1e-15  # add tiny error value to stop errors
+                    need_pulsenum = phase_only and newpar is None
+                    compute_orig = self.__tempo2_phaseorig is None or (
+                        need_pulsenum and self.ref_freq is None
+                    )
 
                     if compute_orig:
-                        if self.ref_freq is None:
-                            with MuteStream(stream=sys.stdout):
+                        resorig = np.zeros_like(self.times)
+                        phaseorig = np.zeros_like(self.times)
+                    else:
+                        phaseorig = self.__tempo2_phaseorig
+
+                    phasenew = np.zeros_like(self.times)
+                    phasenum0 = None
+
+                    # calculate MAX_OBS_VAL chunks at a time, so as not to run out
+                    # of memory
+                    for sidx in range(0, len(self.times), MAX_OBS_VAL):
+                        eidx = min(len(self.times), sidx + MAX_OBS_VAL)
+
+                        if compute_orig:
+                            if self.ref_freq is None:
                                 psrorig = tempopulsar_wrapper(
                                     parfile=self.parfile,
                                     toas=self.__mjdtimes[sidx:eidx],
@@ -652,23 +653,22 @@ class HeterodynedCWSimulator(object):
                                         phasenum0 = phasenum[0]
 
                                     phaseorig[sidx:eidx] += phasenum - phasenum0
-                        else:
-                            if self.__tempo2_pepoch is None:
-                                self.__tempo2_pepoch = (
-                                    self.hetpar.convert_to_tempo_units(
-                                        "PEPOCH", self.hetpar["PEPOCH"]
-                                    ).value
+                            else:
+                                if self.__tempo2_pepoch is None:
+                                    self.__tempo2_pepoch = (
+                                        self.hetpar.convert_to_tempo_units(
+                                            "PEPOCH", self.hetpar["PEPOCH"]
+                                        ).value
+                                    )
+
+                                # calculate the phase for the reference frequency
+                                res_chunk = self.ref_freq * (
+                                    self.times[sidx:eidx] - self.hetpar["PEPOCH"]
                                 )
+                                resorig[sidx:eidx] = res_chunk
+                                phaseorig[sidx:eidx] = res_chunk
 
-                            # calculate the phase for the reference frequency
-                            res_chunk = self.ref_freq * (
-                                self.times[sidx:eidx] - self.hetpar["PEPOCH"]
-                            )
-                            resorig[sidx:eidx] = res_chunk
-                            phaseorig[sidx:eidx] = res_chunk
-
-                    if newpar is not None:
-                        with MuteStream(stream=sys.stdout):
+                        if newpar is not None:
                             psrnew = tempopulsar_wrapper(
                                 parfile=parfile,
                                 toas=self.__mjdtimes[sidx:eidx],
@@ -685,8 +685,8 @@ class HeterodynedCWSimulator(object):
                                 epoch=self.__tempo2_pepoch,
                             )
 
-                if self.__tempo2_phaseorig is None:
-                    self.__tempo2_phaseorig = resorig
+                    if self.__tempo2_phaseorig is None:
+                        self.__tempo2_phaseorig = resorig
 
                 # get phase difference
                 self._phasediff = freqfactor * (phaseorig - phasenew).astype(float)

@@ -3,6 +3,8 @@ A selection of general utility functions.
 """
 
 import ast
+import ctypes
+import io
 import os
 import re
 import string
@@ -11,7 +13,7 @@ from copy import deepcopy
 from functools import reduce
 from math import gcd
 from pathlib import Path
-from tempfile import mkstemp
+from tempfile import TemporaryFile, mkstemp
 
 import appdirs
 import lalpulsar
@@ -70,6 +72,15 @@ TEMPO2_GW_ALIASES = {
     "V1": "VIRGO",
     "VIRGO": "VIRGO",
 }
+
+
+_TEMPO2_MSG_RE = re.compile(r"^\s*\[[^\]\s]+\.[A-Za-z+]+:\d+\]")
+try:
+    _LIBC = ctypes.CDLL(None)
+    _LIBC.fflush.argtypes = [ctypes.c_void_p]
+    _LIBC.fflush.restype = ctypes.c_int
+except Exception:
+    _LIBC = None
 
 
 def gcd_array(denominators):
@@ -668,65 +679,153 @@ def sighandler(signum, frame):
     sys.exit(CHECKPOINT_EXIT_CODE)
 
 
+def _c_fflush():
+    # flush all open C stdio streams
+    if _LIBC is not None:
+        _LIBC.fflush(None)
+
+
 class MuteStream:
     """
-    Class used to mute the output from a stream, e.g., ``stderr`` or
-    ``stdout``.
-
-    This is heavily based on the StackOverflow answer at
-    https://stackoverflow.com/a/29834357/1862861, but only mutes and doesn't
-    capture the output from the given stream.
+    Context manager used to mute output from a stream (e.g., ``stderr`` or
+    ``stdout``), or to capture and filter routine Tempo2 C/C++ diagnostic
+    messages while forwarding unexpected output to ``sys.stderr``.
 
     Parameters
     ----------
-    stream:
-        The stream to be muted. Defaults to ``sys.stderr``.
+    stream: file-like, optional
+        The stream to be muted when ``tempo2=False``. Defaults to
+        ``sys.stderr``.
+    tempo2: bool, optional
+        If ``True``, capture both OS-level ``stdout`` and ``stderr``, suppress
+        TEMPO2 ``[file.C:line]`` diagnostic lines, and forward any other
+        non-empty output to ``sys.stderr``. Defaults to ``False``.
+    enabled: bool, optional
+        Set to ``False`` to make the context manager a no-op. Defaults to
+        ``True``.
     """
 
-    def __init__(self, stream=None):
-        # don't do this if in a Jupyter notebook as it doesn't work due to how
-        # the notebook captures outputs (the check for whether in a notebook is
-        # from https://stackoverflow.com/a/37661854/1862861)
+    def __init__(self, stream=None, tempo2=False, enabled=True):
+        # skip fd redirection inside Jupyter notebooks (ipykernel)
         self.in_notebook = "ipykernel" in sys.modules
+        self.origstream = sys.stderr if stream is None else stream
+        self.tempo2 = bool(tempo2)
+        self.enabled = bool(enabled)
 
-        if not self.in_notebook:
-            self.origstream = sys.stderr if stream is None else stream
-            self.origstreamfd = self.origstream.fileno()
-            # Create a pipe so the stream can be captured:
-            self.pipe_out, self.pipe_in = os.pipe()
+        self._active = False
+        self._saved_fds = []
+        self._cap_file = None
+        self._devnull = None
 
     def __enter__(self):
-        if not self.in_notebook:
-            self.start()
+        self.start()
         return self
 
-    def __exit__(self, type, value, traceback):
-        if not self.in_notebook:
-            self.stop()
+    def __exit__(self, exc_type, exc_value, exc_traceback):
+        self.stop()
 
     def start(self):
         """
-        Start capturing the stream data.
+        Start muting or capturing the target stream(s).
         """
 
-        # Save a copy of the stream:
-        self.streamfd = os.dup(self.origstreamfd)
-        # Replace the original stream with our write pipe:
-        os.dup2(self.pipe_in, self.origstreamfd)
+        if not self.enabled or self.in_notebook or self._active:
+            return
+
+        if self.tempo2:
+            try:
+                stdout_fd = sys.stdout.fileno()
+                stderr_fd = sys.stderr.fileno()
+            except (AttributeError, io.UnsupportedOperation, OSError):
+                return
+
+            sys.stdout.flush()
+            sys.stderr.flush()
+            _c_fflush()
+
+            target_fds = (
+                [stdout_fd, stderr_fd] if stderr_fd != stdout_fd else [stdout_fd]
+            )
+            saved = []
+            cap_file = TemporaryFile(mode="w+b")
+            try:
+                for fd in target_fds:
+                    saved.append((os.dup(fd), fd))
+                for _, fd in saved:
+                    os.dup2(cap_file.fileno(), fd)
+            except Exception:
+                for sfd, _ in saved:
+                    os.close(sfd)
+                cap_file.close()
+                raise
+
+            self._cap_file = cap_file
+            self._saved_fds = saved
+            self._active = True
+        else:
+            try:
+                orig_fd = self.origstream.fileno()
+            except (AttributeError, io.UnsupportedOperation, OSError):
+                return
+
+            self.origstream.flush()
+            _c_fflush()
+
+            saved_fd = os.dup(orig_fd)
+            devnull = open(os.devnull, "wb")
+            try:
+                os.dup2(devnull.fileno(), orig_fd)
+            except Exception:
+                os.close(saved_fd)
+                devnull.close()
+                raise
+
+            self._devnull = devnull
+            self._saved_fds = [(saved_fd, orig_fd)]
+            self._active = True
 
     def stop(self):
         """
-        Stop capturing the stream data.
+        Restore the original stream(s) and emit any unfiltered output.
         """
-        # Flush the streams
-        self.origstream.flush()
-        # Close the pipe:
-        os.close(self.pipe_in)
-        os.close(self.pipe_out)
-        # Restore the original stream:
-        os.dup2(self.streamfd, self.origstreamfd)
-        # Close the duplicate stream:
-        os.close(self.streamfd)
+
+        if not self._active:
+            return
+
+        captured = ""
+        try:
+            if self.tempo2:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            else:
+                self.origstream.flush()
+            _c_fflush()
+        finally:
+            for saved_fd, target_fd in self._saved_fds:
+                try:
+                    os.dup2(saved_fd, target_fd)
+                finally:
+                    os.close(saved_fd)
+            self._saved_fds = []
+            self._active = False
+
+            if self._devnull is not None:
+                self._devnull.close()
+                self._devnull = None
+
+            if self._cap_file is not None:
+                try:
+                    self._cap_file.seek(0)
+                    captured = self._cap_file.read().decode("utf-8", errors="replace")
+                finally:
+                    self._cap_file.close()
+                    self._cap_file = None
+
+        if self.tempo2 and captured:
+            for line in captured.splitlines(keepends=True):
+                if line.strip() and not _TEMPO2_MSG_RE.match(line):
+                    sys.stderr.write(line)
+            sys.stderr.flush()
 
 
 def parse_args(input_args, parser):
