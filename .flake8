@@ -7,7 +7,6 @@ exclude =
     dist/,
     *__init__.py,
     docs/comparisons/scripts/comparitors.py,
-    cwinpy/_version.py,
 max-line-length = 120
 ignore =
     E129,

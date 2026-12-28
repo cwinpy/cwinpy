@@ -17,11 +17,13 @@ from cwinpy.info import (
 def check_connection():
     from socket import create_connection, gaierror, herror
 
+    from requests.exceptions import ConnectionError
+
     from cwinpy.info import OSDF_GWOSC_DATA_SERVER
 
     try:
         create_connection((OSDF_GWOSC_DATA_SERVER, 80))
-    except (TimeoutError, ConnectionRefusedError, gaierror, herror):
+    except (TimeoutError, ConnectionError, ConnectionRefusedError, gaierror, herror):
         return False
 
     return True

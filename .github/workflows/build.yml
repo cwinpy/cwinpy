@@ -34,8 +34,6 @@ jobs:
         python -m pip install -e .
     - name: Run test suite
       run: |
-        # disable numba jit for code coverage (see https://stackoverflow.com/a/26894553/1862861)
-        export NUMBA_DISABLE_JIT=1
         pytest --cov=cwinpy
     - name: Run codecov
       run: |

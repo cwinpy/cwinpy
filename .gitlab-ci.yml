@@ -18,9 +18,10 @@ include:
       code_quality_analyzer: flake8
       dependency_scanning: false
       python_versions:
-        - "3.9"
         - "3.10"
         - "3.11"
+        - "3.12"
+        - "3.13"
 
   # Configure dependency scanning manually to use uv.lock generated below
   - component: git.ligo.org/components/dependency-scanning/main@~latest
@@ -35,7 +36,7 @@ uv_lock:
   stage: .pre
   image: ghcr.io/prefix-dev/pixi:latest
   variables:
-    PYTHON_VERSION: "3.9"
+    PYTHON_VERSION: "3.11"
   script:
     - pixi add --frozen python=${PYTHON_VERSION} uv
     - pixi install
@@ -71,9 +72,7 @@ python_test:
         --cov=cwinpy
         --cov-report=xml:coverage.xml
         --junit-xml=junit.xml
-        --pyargs
         -ra
-        cwinpy.test
 
 # Add an extra job to run the tests with the minimum dependencies
 python_test_min:
@@ -81,4 +80,4 @@ python_test_min:
   parallel: null
   needs: [uv_lock]
   variables:
-    PYTHON_VERSION: "3.9"
+    PYTHON_VERSION: "3.11"
