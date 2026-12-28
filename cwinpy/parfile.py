@@ -513,6 +513,11 @@ class PulsarParameters:
         ptype = lalpulsar.PulsarGetParamType(self._pulsarparameters, tkey)
 
         if ptype == lalpulsar.PULSARTYPE_REAL8_t:
+            if sidx is not None:
+                # don't try getting a value if sidx is set (so, e.g., A1_2 doesn't
+                # fall back to returning A1)
+                return None
+
             if not geterr:
                 value = lalpulsar.PulsarGetREAL8Param(self._pulsarparameters, tkey)
             else:
