@@ -2542,10 +2542,10 @@ class Heterodyne:
         # check for libstempo
         if usetempo2:
             if check_for_tempo2():
-                from libstempo import tempopulsar
+                from ..signal import tempopulsar_wrapper
 
                 self._usetempo2 = True
-                self._tempopulsar = tempopulsar
+                self._tempopulsar = tempopulsar_wrapper
             else:
                 raise ImportError("libstempo must be installed to use TEMPO2")
 

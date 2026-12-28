@@ -1,5 +1,8 @@
 import math
+import os
 from copy import deepcopy
+from io import StringIO
+from tempfile import mkstemp
 
 import lal
 import lalpulsar
@@ -12,7 +15,6 @@ from .utils import (
     TEMPO2_GW_ALIASES,
     MuteStream,
     check_for_tempo2,
-    get_psr_name,
     gps_vector_to_times,
     initialise_ephemeris,
     is_par_file,
@@ -20,6 +22,47 @@ from .utils import (
 )
 
 LALPULSAR_OLD_PEPOCH = Version(lalpulsar.__version__) <= Version("7.1.0")
+
+
+def tempopulsar_wrapper(**kwargs):
+    if not check_for_tempo2():
+        return None
+
+    if (parfile := kwargs.pop("parfile", None)) is None:
+        raise ValueError("No par file has been given")
+
+    from libstempo import tempopulsar
+
+    tmppar = mkstemp(suffix=".par")
+
+    # create temporary copy of par file and ammend/append
+    # CORRECT_TROPOSPHERE N/NE_SW 0 so that no atmospheric refraction
+    # delays/solar wind dispersion delays are included
+    if isinstance(parfile, PulsarParameters):
+        fpin = StringIO(parfile.pp_to_str())
+    else:
+        fpin = open(parfile, "r")
+
+    # copy contents and ammend lines
+    with fpin, open(tmppar[1], "w") as fpout:
+        for line in fpin.readlines():
+            if line.startswith(("CORRECT_TROPOSPHERE", "NE_SW")):
+                # ignore these lines
+                continue
+
+            fpout.write(line)
+
+        fpout.write("CORRECT_TROPOSPHERE N\n")
+        fpout.write("NE_SW 0\n")
+        fpout.close()
+
+    # create tempopulsar object
+    tpsr = tempopulsar(parfile=tmppar, **kwargs)
+
+    # remove temporary file
+    os.remove(tmppar[1])
+
+    return tpsr
 
 
 class HeterodynedCWSimulator(object):
@@ -581,7 +624,6 @@ class HeterodynedCWSimulator(object):
                 import sys
 
                 from astropy.time import Time
-                from libstempo import tempopulsar
 
                 # maximum number of obsverations that can be used at once (see tempo2.h)
                 MAX_OBS_VAL = 20000
@@ -604,7 +646,7 @@ class HeterodynedCWSimulator(object):
 
                     if self.ref_freq is None:
                         with MuteStream(stream=sys.stdout):
-                            psrorig = tempopulsar(
+                            psrorig = tempopulsar_wrapper(
                                 parfile=self.parfile,
                                 toas=mjdtimes[sidx:eidx],
                                 toaerrs=toaerr,
@@ -643,7 +685,7 @@ class HeterodynedCWSimulator(object):
 
                     if newpar is not None:
                         with MuteStream(stream=sys.stdout):
-                            psrnew = tempopulsar(
+                            psrnew = tempopulsar_wrapper(
                                 parfile=parfile,
                                 toas=mjdtimes[sidx:eidx],
                                 toaerrs=toaerr,
@@ -685,12 +727,7 @@ class HeterodynedCWSimulator(object):
             if not self.usetempo2:
                 return par, None
             else:
-                # convert PulsarParameters to a file and return
-                import tempfile
-
-                parfile = tempfile.mkstemp(suffix=".par", prefix=get_psr_name(par))
-                par.pp_to_par(parfile[1])
-                return par, parfile[1]
+                return par, par
 
         if isinstance(par, str):
             if not is_par_file(par):
