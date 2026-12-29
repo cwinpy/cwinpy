@@ -1,7 +1,10 @@
 import os
-from urllib.error import HTTPError
+from socket import create_connection
 
 import pytest
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import HTTPError as RequestsHTTPError
+from requests.exceptions import Timeout as RequestsTimeout
 
 from cwinpy.heterodyne import remote_frame_cache
 from cwinpy.info import (
@@ -15,18 +18,11 @@ from cwinpy.info import (
 
 
 def check_connection():
-    from socket import create_connection, gaierror, herror
-
-    from requests.exceptions import ConnectionError
-
-    from cwinpy.info import OSDF_GWOSC_DATA_SERVER
-
     try:
-        create_connection((OSDF_GWOSC_DATA_SERVER, 80))
-    except (TimeoutError, ConnectionError, ConnectionRefusedError, gaierror, herror):
+        with create_connection((OSDF_GWOSC_DATA_SERVER, 443), timeout=5):
+            return True
+    except OSError:
         return False
-
-    return True
 
 
 @pytest.mark.skipif(
@@ -63,9 +59,18 @@ def test_frame_cache():
 
                             # make sure a list of frame files has been produced
                             assert len(cache[det]) > 1
-                        except HTTPError:
-                            # ignore if no connection available
-                            pass
+                        except RequestsHTTPError as exc:
+                            if exc.response is None or exc.response.status_code >= 500:
+                                pytest.skip(f"Server error from {host}: {exc}")
+                            raise
+                        except (
+                            RequestsConnectionError,
+                            RequestsTimeout,
+                            OSError,
+                        ) as exc:
+                            pytest.skip(
+                                f"Connection to {host} failed during query: {exc}"
+                            )
 
 
 def test_is_hwinj():
