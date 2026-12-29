@@ -6,8 +6,8 @@ import warnings
 from pathlib import Path
 
 import bilby
-from configargparse import DefaultConfigFileParser
 
+from ..cwinpyargparser import CWInPyConfigFileParser
 from ..utils import relative_topdir
 from . import CondorLayer
 
@@ -328,7 +328,7 @@ class PulsarPELayer(CondorLayer):
             )
 
             # write out configuration file
-            parseobj = DefaultConfigFileParser()
+            parseobj = CWInPyConfigFileParser()
             if not configfile.exists():
                 with open(configfile, "w") as fp:
                     fp.write(parseobj.serialize(curconfig))

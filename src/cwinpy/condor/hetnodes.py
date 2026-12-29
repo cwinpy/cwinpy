@@ -3,9 +3,9 @@ import os
 import re
 from math import ceil
 
-from configargparse import DefaultConfigFileParser
 from scitokens import SciToken
 
+from ..cwinpyargparser import CWInPyConfigFileParser
 from ..heterodyne.base import Heterodyne, frame_information
 from ..utils import relative_topdir
 from . import CondorLayer
@@ -50,12 +50,10 @@ def _is_htcondor_scitoken_local_issuer():
     """
     Test whether the machine being used is configured to use a local issuer
     or not. See `here <https://git.ligo.org/lscsoft/bilby_pipe/-/issues/304#note_1033251>`_
-    for where this logic comes from. This code is copied from bilby_pipe.
+    for where this logic comes from. This code is based on that from bilby_pipe.
     """
-    try:
-        from htcondor import param
-    except ModuleNotFoundError:
-        return True
+
+    from htcondor2 import param
 
     return param.get("LOCAL_CREDMON_ISSUER", None) is not None
 
@@ -478,7 +476,7 @@ class HeterodyneLayer(CondorLayer):
             )
 
             # write out the configuration files for each job
-            parseobj = DefaultConfigFileParser()
+            parseobj = CWInPyConfigFileParser()
             with open(configfile, "w") as fp:
                 fp.write(parseobj.serialize(config))
 
@@ -588,7 +586,7 @@ class MergeLayer(CondorLayer):
             "overwrite", section="merge", otype=bool, default=True
         )
 
-        parseobj = DefaultConfigFileParser()
+        parseobj = CWInPyConfigFileParser()
         with open(configfile, "w") as fp:
             fp.write(parseobj.serialize(configs))
 

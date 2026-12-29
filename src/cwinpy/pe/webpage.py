@@ -75,7 +75,7 @@ RESULTS_HEADER_FORMATS = {
     "Q22": {
         "html": r"\(Q_{22}^{95\%}\) upper limit (kg m<sup>2</sup>)",
         "htmlshort": r"\(Q_{{22}}^{{95\%}}\) kg m<sup>2</sup>",
-        "tooltip": "Upper limit on the <i>l</i>=<i>m</i>=2 mass quadrupole moment",
+        "tooltip": ("Upper limit on the <i>l</i>=<i>m</i>=2 mass quadrupole moment"),
         "ultablename": "Q22_{}_95%UL",
         "formatter": set_formats(name="Q22", type="html", dp=1, scinot=True),
     },

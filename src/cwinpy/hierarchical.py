@@ -11,6 +11,7 @@ from lintegrate import logtrapz
 from scipy.interpolate import splev, splrep
 from scipy.stats import expon, gaussian_kde, truncnorm
 
+from .pe.likelihood import BILBY_OLD_LIKELIHOOD_BEHAVIOUR
 from .utils import ellipticity_to_q22, q22_to_ellipticity
 
 #: Allowed distributions and their required hyperparameters (allow with names of any scale hyperparameters)
@@ -561,37 +562,23 @@ class BoundedGaussianDistribution(BaseDistribution):
             # set final weight
             weights[self.nmodes - 1] = 1.0 - np.sum(weights[:-1])
 
-        # cumulative normalised weights
-        cweights = np.cumsum(np.asarray(weights) / np.sum(weights))
+        rng = np.random.default_rng() if random_state is None else random_state
 
         # pick mode and draw sample
-        if self.nmodes == 1:
-            sample = truncnorm.rvs(
-                (self.low - mus[0]) / sigmas[0],
-                (self.high - mus[0]) / sigmas[0],
-                loc=mus[0],
-                scale=sigmas[0],
-                size=size,
-                random_state=random_state,
-            )
-        else:
-            sample = np.zeros(size)
-            for i in range(size):
-                mode = np.argwhere(cweights - np.random.rand() > 0)[0][0]
+        pweights = np.asarray(weights, dtype=float) / np.sum(weights)
+        modes = rng.choice(self.nmodes, size=size, p=pweights)
+        mu_arr = np.asarray(mus, dtype=float)[modes]
+        sigma_arr = np.asarray(sigmas, dtype=float)[modes]
+        sample = truncnorm.rvs(
+            (self.low - mu_arr) / sigma_arr,
+            (self.high - mu_arr) / sigma_arr,
+            loc=mu_arr,
+            scale=sigma_arr,
+            size=size,
+            random_state=rng,
+        )
 
-                sample[i] = truncnorm.rvs(
-                    (self.low - mus[mode]) / sigmas[mode],
-                    (self.high - mus[mode]) / sigmas[mode],
-                    loc=mus[mode],
-                    scale=sigmas[mode],
-                    size=1,
-                    random_state=random_state,
-                )
-
-            if size == 1:
-                sample = sample[0]
-
-        return sample
+        return float(np.asarray(sample).item()) if size == 1 else sample
 
 
 class ExponentialDistribution(BaseDistribution):
@@ -1090,25 +1077,11 @@ class HistogramDistribution(BaseDistribution):
                 # set final weight
                 weights[i] = 1.0 - np.sum(weights[:-1])
 
-        # cumulative normalised weights
-        cweights = np.cumsum(np.asarray(weights) / np.sum(weights))
-
         # pick bin and draw sample
-        if self.nbins == 1:
-            sample = rng.uniform(self.low, self.high, size=size)
-        else:
-            sample = np.zeros(size)
-            for i in range(size):
-                bin = np.argwhere(cweights - rng.uniform() > 0)[0][0]
-
-                sample[i] = rng.uniform(
-                    self.binedges[bin], self.binedges[bin + 1], size=1
-                )
-
-            if size == 1:
-                sample = sample[0]
-
-        return sample
+        pweights = np.asarray(weights, dtype=float) / np.sum(weights)
+        bins = rng.choice(self.nbins, size=size, p=pweights)
+        sample = rng.uniform(self.binedges[bins], self.binedges[bins + 1])
+        return float(sample[0]) if size == 1 else sample
 
 
 def create_distribution(name, distribution, distkwargs={}):
@@ -1590,7 +1563,7 @@ class MassQuadrupoleDistribution:
             ):
                 # resample to uniform prior
                 possamps = result.posterior[keystr]
-                lnweights = prior.log_prob(possamps)
+                lnweights = prior.ln_prob(possamps)
                 weights = np.exp(lnweights - np.max(lnweights))
                 samples = possamps[weights > np.random.rand(len(weights))]
 
@@ -1855,9 +1828,11 @@ class MassQuadrupoleDistribution:
         if self._likelihood is None:
             self._set_likelihood()
 
-        self._likelihood.parameters = parameters
-
-        return self._likelihood.log_likelihood()
+        if BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
+            self._likelihood.parameters = parameters
+            return self._likelihood.log_likelihood()
+        else:
+            return self._likelihood.log_likelihood(parameters=parameters)
 
     def sample(self, **run_kwargs):
         """
@@ -1994,7 +1969,10 @@ class MassQuadrupoleDistributionLikelihood(bilby.core.likelihood.Likelihood):
         self.likelihoods = likelihoods
         self.samples = samples
 
-        super().__init__(parameters=inferred_parameters)
+        if BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
+            super().__init__(parameters=inferred_parameters)
+        else:
+            super().__init__()
 
     @property
     def likelihoods(self):
@@ -2055,10 +2033,13 @@ class MassQuadrupoleDistributionLikelihood(bilby.core.likelihood.Likelihood):
 
         self._samples = samples
 
-    def log_likelihood(self):
+    def log_likelihood(self, parameters=None):
         """
         Evaluate the log likelihood.
         """
+
+        if BILBY_OLD_LIKELIHOOD_BEHAVIOUR or parameters is None:
+            parameters = self.parameters
 
         log_like = 0.0  # initialise the log likelihood
 
@@ -2067,13 +2048,13 @@ class MassQuadrupoleDistributionLikelihood(bilby.core.likelihood.Likelihood):
             for samps in self.samples:
                 with np.errstate(divide="ignore"):
                     log_like += np.log(
-                        np.mean(self.distribution.pdf(samps, self.parameters))
+                        np.mean(self.distribution.pdf(samps, parameters))
                     )
             log_like = np.nan_to_num(log_like)
         else:
             # evaluate the hyperparameter distribution
             if self.distribution.scale_parameters and np.all(
-                np.array(list(self.parameters.values())) != 0.0
+                np.array(list(parameters.values())) != 0.0
             ):
                 # if distribution has scale parameters add points to the
                 # grid to make sure the pdf is well enough samples to avoid
@@ -2088,8 +2069,8 @@ class MassQuadrupoleDistributionLikelihood(bilby.core.likelihood.Likelihood):
                     # modes to define the finer grid points
                     grid = np.copy(self.grid)
                     for i in range(self.distribution.nmodes):
-                        sample_std = self.parameters[f"sigma{i}"]
-                        sample_mean = self.parameters[f"mu{i}"]
+                        sample_std = parameters[f"sigma{i}"]
+                        sample_mean = parameters[f"mu{i}"]
 
                         grid = np.concatenate(
                             (
@@ -2116,12 +2097,12 @@ class MassQuadrupoleDistributionLikelihood(bilby.core.likelihood.Likelihood):
 
                     # make sure identical parameters give identical likelihood by seeding the RNG
                     seed = np.binary_repr(
-                        sum(self.parameters.values()).as_integer_ratio()[0]
+                        sum(parameters.values()).as_integer_ratio()[0]
                     )[:63]
                     rng = np.random.default_rng(int(seed, 2))
 
                     samples = self.distribution.sample(
-                        self.parameters, 100, random_state=rng
+                        parameters, 100, random_state=rng
                     )
                     sample_std = samples.std()
                     sample_mean = samples.mean()
@@ -2146,7 +2127,7 @@ class MassQuadrupoleDistributionLikelihood(bilby.core.likelihood.Likelihood):
             else:
                 # the grid is the same for all likelihoods
                 grid = self.grid
-            logp = self.distribution.log_pdf(grid, self.parameters)
+            logp = self.distribution.log_pdf(grid, parameters)
 
             # log-likelihood numerically integrating over grid
             for logl in self.likelihoods:
@@ -2168,10 +2149,15 @@ class MassQuadrupoleDistributionLikelihood(bilby.core.likelihood.Likelihood):
         will always given :math:`-\\infty`.
         """
 
-        for p in self.parameters:
-            self.parameters[p] = 0.0
+        if BILBY_OLD_LIKELIHOOD_BEHAVIOUR:
+            for p in self.parameters:
+                self.parameters[p] = 0.0
 
-        return self.log_likelihood()
+            return self.log_likelihood()
+        else:
+            return self.log_likelihood(
+                {p: 0.0 for p in self.distribution.unknown_parameters}
+            )
 
     def __len__(self):
         return self._nsources

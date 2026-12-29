@@ -51,7 +51,7 @@ dependencies = [
     "gwosc >= 0.5.4",
     "gwpy >= 2.1.2",
     "healpy >=1.17.1",
-    "htcondor >= 10.0.9",
+    "htcondor >= 25.0.10",
     "lalsuite >= 7.23",
     "lintegrate >= 0.2.0",
     "matplotlib >= 3.6.0",
@@ -77,9 +77,7 @@ test = [
     "libstempo >= 2.4.6",
     "pytest >= 4.6",
     "pytest_socket",
-    "pytest-astropy",
     "pytest-cov",
-    "pytest-runner",
 ]
 # documentation
 docs = [
@@ -97,7 +95,7 @@ docs = [
 dev = [
     "black",
     "codespell >= 1.3.0",
-    "isort[pyproject]",
+    "isort",
     "flake8",
     "pre-commit",
 ]
@@ -157,3 +155,6 @@ docs = { features = ["docs"], solve-group = "default" }
 
 [tool.pytest.ini_options]
 testpaths = ["src/cwinpy/test"]
+markers = [
+    "slow: mark test as slow to run (requires --run-slow)",
+]
