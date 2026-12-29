@@ -483,27 +483,21 @@ class PulsarParameters:
         # NOTE: this is problematic for glitch parameters, e.g., GLF0, which could provide
         # values to multiple glitches, so this cannot be used to get individual glitch
         # parameters).
-        sname = re.sub(r"_\d", "", tkey) if "_" in tkey else re.sub(r"\d", "", tkey)
         sidx = None
         indkey = None
-        if sname != tkey and tkey[0:2] != "GL":
-            # check additional index is an integer
-            try:
-                sidx = (
-                    int(tkey.split("_")[-1]) if "_" in tkey else int(tkey[len(sname) :])
-                )
-            except ValueError:
-                pass
-
-            # change tkey for checking parameter exists
-            if sidx is not None:
-                indkey = tkey  # key with index
-                tkey = sname
-
-            # check if parameter key is present otherwise switch back to original name
-            # (needed for, e.g., 'H0', 'PHI0', ...)
-            if not lalpulsar.PulsarCheckParam(self._pulsarparameters, tkey):
-                tkey = indkey
+        if not lalpulsar.PulsarCheckParam(self._pulsarparameters, tkey):
+            sname = re.sub(r"_?\d+$", "", tkey)
+            if sname and sname != tkey and tkey[:2].upper() != "GL":
+                sidx = int(tkey[len(sname) :].lstrip("_"))
+                if (
+                    lalpulsar.PulsarCheckParam(self._pulsarparameters, sname)
+                    and lalpulsar.PulsarGetParamType(self._pulsarparameters, sname)
+                    == lalpulsar.PULSARTYPE_REAL8Vector_t
+                ):
+                    indkey = tkey
+                    tkey = sname
+                else:
+                    sidx = None
 
         # check if parameter given by the key is present
         if not lalpulsar.PulsarCheckParam(self._pulsarparameters, tkey):
@@ -513,11 +507,6 @@ class PulsarParameters:
         ptype = lalpulsar.PulsarGetParamType(self._pulsarparameters, tkey)
 
         if ptype == lalpulsar.PULSARTYPE_REAL8_t:
-            if sidx is not None:
-                # don't try getting a value if sidx is set (so, e.g., A1_2 doesn't
-                # fall back to returning A1)
-                return None
-
             if not geterr:
                 value = lalpulsar.PulsarGetREAL8Param(self._pulsarparameters, tkey)
             else:
