@@ -7,7 +7,6 @@ import inspect
 import os
 import re
 import signal
-import sys
 import tempfile
 import warnings
 from pathlib import Path
@@ -39,6 +38,7 @@ from ..utils import (
     get_psr_name,
     initialise_ephemeris,
     is_par_file,
+    tempopulsar_wrapper,
     times_to_gps_vector,
 )
 from .fastheterodyne import fast_filter_and_downsample, fast_heterodyne
@@ -1908,7 +1908,7 @@ class Heterodyne:
                             if self.detector not in TEMPO2_GW_ALIASES:
                                 raise KeyError("Detector is not available in TEMPO2")
 
-                            with MuteStream(stream=sys.stdout):
+                            with MuteStream(tempo2=True):
                                 tempopsr = self._tempopulsar(
                                     parfile=self._pulsars[pulsar],
                                     toas=gpstimesint,
@@ -1938,7 +1938,9 @@ class Heterodyne:
 
                             # create interpolation function
                             k = (len(timesint) - 1) if len(timesint) < 4 else 3
-                            tckphase = splrep(timesint, phaseint, k=k)
+                            tckphase = splrep(
+                                timesint, phaseint.astype(np.float64), k=k
+                            )
                             hetphase = self.freqfactor * splev(
                                 data.times.value, tckphase
                             )
@@ -2542,10 +2544,8 @@ class Heterodyne:
         # check for libstempo
         if usetempo2:
             if check_for_tempo2():
-                from libstempo import tempopulsar
-
                 self._usetempo2 = True
-                self._tempopulsar = tempopulsar
+                self._tempopulsar = tempopulsar_wrapper
             else:
                 raise ImportError("libstempo must be installed to use TEMPO2")
 

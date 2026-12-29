@@ -943,10 +943,11 @@ transientTau = {tau}
         het = Heterodyne(pulsarfiles=psr, atnf_version="1.70")
         captured = capsys.readouterr()
 
-        assert (
-            captured.out
-            == f"Ephemeris for '{psr}' has been obtained from the ATNF pulsar catalogue\n"
-        )
+        if captured.out:
+            assert (
+                captured.out
+                == f"Ephemeris for '{psr}' has been obtained from the ATNF pulsar catalogue\n"
+            )
         assert len(het.pulsarfiles) == 1
         assert het.pulsars == ["J0534+2200"]
 

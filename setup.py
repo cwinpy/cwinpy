@@ -7,6 +7,7 @@ sources.
 
 import sys
 from setuptools import Extension, setup
+from Cython.Build import cythonize
 
 extra_compile_args = [
     "-Wall",
@@ -34,7 +35,6 @@ ext_modules = [
         include_dirs=["src/cwinpy/heterodyne"],
         libraries=["m"],
         extra_compile_args=extra_compile_args,
-        cython_directives=cython_directives,
     ),
     Extension(
         "cwinpy.pe.fastlikelihood",
@@ -42,7 +42,6 @@ ext_modules = [
         include_dirs=["src/cwinpy/pe"],
         libraries=["m"],
         extra_compile_args=extra_compile_args,
-        cython_directives=cython_directives,
     ),
     Extension(
         "cwinpy._cutils",
@@ -50,8 +49,7 @@ ext_modules = [
         include_dirs=["src/cwinpy"],
         libraries=["m"],
         extra_compile_args=extra_compile_args,
-        cython_directives=cython_directives,
     ),
 ]
 
-setup(ext_modules=ext_modules)
+setup(ext_modules=cythonize(ext_modules, compiler_directives=cython_directives))

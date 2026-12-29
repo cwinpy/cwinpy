@@ -1,9 +1,11 @@
 import math
+import os
 from copy import deepcopy
 
 import lal
 import lalpulsar
 import numpy as np
+from astropy.time import Time
 from packaging.version import Version
 
 from .heterodyne.fastheterodyne import fast_heterodyne
@@ -12,10 +14,10 @@ from .utils import (
     TEMPO2_GW_ALIASES,
     MuteStream,
     check_for_tempo2,
-    get_psr_name,
     gps_vector_to_times,
     initialise_ephemeris,
     is_par_file,
+    tempopulsar_wrapper,
     times_to_gps_vector,
 )
 
@@ -335,6 +337,11 @@ class HeterodynedCWSimulator(object):
 
         from astropy.time import Time
 
+        # reset cached MJD times and TEMPO2 phases whenever times changes
+        self.__mjdtimes = None
+        self.__tempo2_phaseorig = None
+        self.__tempo2_pepoch = None
+
         if times is None:
             self.__times = None
             self.__gpstimes = None
@@ -577,75 +584,94 @@ class HeterodynedCWSimulator(object):
                 self._phasediff = -phase.data.astype(float)
 
             if self.usetempo2:
-                # use TEMPO2 for phase calculation
-                import sys
+                with MuteStream(tempo2=True):
+                    # use TEMPO2 for phase calculation
+                    # maximum number of obsverations that can be used at once (see tempo2.h)
+                    MAX_OBS_VAL = 20000
 
-                from astropy.time import Time
-                from libstempo import tempopulsar
+                    # convert times to MJD once and cache
+                    if self.__mjdtimes is None:
+                        self.__mjdtimes = Time(
+                            self.times, format="gps", scale="utc"
+                        ).mjd
 
-                # maximum number of obsverations that can be used at once (see tempo2.h)
-                MAX_OBS_VAL = 20000
+                    toaerr = 1e-15  # add tiny error value to stop errors
+                    need_pulsenum = phase_only and newpar is None
+                    compute_orig = self.__tempo2_phaseorig is None or (
+                        need_pulsenum and self.ref_freq is None
+                    )
 
-                # convert times to MJD
-                mjdtimes = Time(self.times, format="gps", scale="utc").mjd
+                    if compute_orig:
+                        resorig = np.zeros_like(self.times)
+                        phaseorig = np.zeros_like(self.times)
+                    else:
+                        phaseorig = self.__tempo2_phaseorig
 
-                toaerr = 1e-15  # add tiny error value to stop errors
-                psrorig = None
+                    phasenew = np.zeros_like(self.times)
+                    phasenum0 = None
 
-                phaseorig = np.zeros_like(self.times)
-                phasenew = np.zeros_like(self.times)
-                phasenum0 = None
+                    # calculate MAX_OBS_VAL chunks at a time, so as not to run out
+                    # of memory
+                    for sidx in range(0, len(self.times), MAX_OBS_VAL):
+                        eidx = min(len(self.times), sidx + MAX_OBS_VAL)
 
-                # calculate MAX_OBS_VAL chunks at a time, so as not to run out
-                # of memory
-                for i in range(1 + len(self.times) // MAX_OBS_VAL):
-                    sidx = i * MAX_OBS_VAL
-                    eidx = min(len(self.times), sidx + MAX_OBS_VAL)
-
-                    if self.ref_freq is None:
-                        with MuteStream(stream=sys.stdout):
-                            psrorig = tempopulsar(
-                                parfile=self.parfile,
-                                toas=mjdtimes[sidx:eidx],
-                                toaerrs=toaerr,
-                                observatory=TEMPO2_GW_ALIASES[self.__detector_name],
-                                dofit=False,
-                                obsfreq=0.0,  # set to 0 so as not to calculate DM delay
-                            )
-
-                            # get phase residuals
-                            # NOTE: referencing this to a site and epoch may not be
-                            # necessary, but we'll do it as a precaution
-                            phaseorig[sidx:eidx] = psrorig.phaseresiduals(
-                                removemean="refphs",
-                                site="@",
-                                epoch=psrorig["PEPOCH"].val,
-                            )
-
-                            if phase_only and newpar is None:
-                                # get the correction for the phase epoch
-                                phasenum = psrorig.pulsenumbers(
-                                    updatebats=False,
-                                    formresiduals=False,
-                                    removemean=False,
+                        if compute_orig:
+                            if self.ref_freq is None:
+                                psrorig = tempopulsar_wrapper(
+                                    parfile=self.parfile,
+                                    toas=self.__mjdtimes[sidx:eidx],
+                                    toaerrs=toaerr,
+                                    observatory=TEMPO2_GW_ALIASES[self.__detector_name],
+                                    dofit=False,
+                                    obsfreq=0.0,  # set to 0 so as not to calculate DM delay
                                 )
 
-                                if phasenum0 is None:
-                                    # get phase number from first loop
-                                    phasenum0 = phasenum[0]
+                                if self.__tempo2_pepoch is None:
+                                    self.__tempo2_pepoch = psrorig["PEPOCH"].val
 
-                                phaseorig[sidx:eidx] += phasenum - phasenum0
-                    else:
-                        # calculate the phase for the reference frequency
-                        phaseorig[sidx:eidx] = self.ref_freq * (
-                            self.times[sidx:eidx] - self.hetpar["PEPOCH"]
-                        )
+                                # get phase residuals
+                                # NOTE: referencing this to a site and epoch may not be
+                                # necessary, but we'll do it as a precaution
+                                res_chunk = psrorig.phaseresiduals(
+                                    removemean="refphs",
+                                    site="@",
+                                    epoch=self.__tempo2_pepoch,
+                                )
+                                resorig[sidx:eidx] = res_chunk
+                                phaseorig[sidx:eidx] = res_chunk
 
-                    if newpar is not None:
-                        with MuteStream(stream=sys.stdout):
-                            psrnew = tempopulsar(
+                                if need_pulsenum:
+                                    # get the correction for the phase epoch
+                                    phasenum = psrorig.pulsenumbers(
+                                        updatebats=False,
+                                        formresiduals=False,
+                                        removemean=False,
+                                    )
+
+                                    if phasenum0 is None:
+                                        # get phase number from first loop
+                                        phasenum0 = phasenum[0]
+
+                                    phaseorig[sidx:eidx] += phasenum - phasenum0
+                            else:
+                                if self.__tempo2_pepoch is None:
+                                    self.__tempo2_pepoch = (
+                                        self.hetpar.convert_to_tempo_units(
+                                            "PEPOCH", self.hetpar["PEPOCH"]
+                                        ).value
+                                    )
+
+                                # calculate the phase for the reference frequency
+                                res_chunk = self.ref_freq * (
+                                    self.times[sidx:eidx] - self.hetpar["PEPOCH"]
+                                )
+                                resorig[sidx:eidx] = res_chunk
+                                phaseorig[sidx:eidx] = res_chunk
+
+                        if newpar is not None:
+                            psrnew = tempopulsar_wrapper(
                                 parfile=parfile,
-                                toas=mjdtimes[sidx:eidx],
+                                toas=self.__mjdtimes[sidx:eidx],
                                 toaerrs=toaerr,
                                 observatory=TEMPO2_GW_ALIASES[self.__detector_name],
                                 dofit=False,
@@ -656,12 +682,11 @@ class HeterodynedCWSimulator(object):
                             phasenew[sidx:eidx] = psrnew.phaseresiduals(
                                 removemean="refphs",
                                 site="@",
-                                epoch=psrorig["PEPOCH"].val
-                                if psrorig is not None
-                                else self.hetpar.convert_to_tempo_units(
-                                    "PEPOCH", self.hetpar["PEPOCH"]
-                                ).value,
+                                epoch=self.__tempo2_pepoch,
                             )
+
+                    if self.__tempo2_phaseorig is None:
+                        self.__tempo2_phaseorig = resorig
 
                 # get phase difference
                 self._phasediff = freqfactor * (phaseorig - phasenew).astype(float)
@@ -685,18 +710,13 @@ class HeterodynedCWSimulator(object):
             if not self.usetempo2:
                 return par, None
             else:
-                # convert PulsarParameters to a file and return
-                import tempfile
+                return par, par
 
-                parfile = tempfile.mkstemp(suffix=".par", prefix=get_psr_name(par))
-                par.pp_to_par(parfile[1])
-                return par, parfile[1]
-
-        if isinstance(par, str):
+        if isinstance(par, (str, os.PathLike)):
             if not is_par_file(par):
                 raise IOError("Could not read in parameter file: '{}'".format(par))
             else:
-                return PulsarParameters(par), par
+                return PulsarParameters(str(par)), str(par)
         else:
             raise TypeError("The parameter file must be a string")
 
