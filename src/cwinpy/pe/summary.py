@@ -20,8 +20,8 @@ from .peutils import UpperLimitTable, find_results_files, optimal_snr, results_o
 from .webpage import (
     PULSAR_HEADER_FORMATS,
     RESULTS_HEADER_FORMATS,
-    SCRIPTS_AND_CSS,
     CWPage,
+    copy_css_and_js_scripts,
     make_html,
     open_html,
 )
@@ -207,7 +207,7 @@ def pulsar_summary_plots(
                 outpath / f"{filename}{plotformat}", dpi=kwargs.get("dpi", 150)
             )
             summaryfiles[filename] = outpath / f"{filename}{plotformat}"
-            plt.close()
+            plt.close(hetfig)
 
             if isinstance(webpage, CWPage):
                 webpage.make_heading("Time series", hsize=2, anchor="time-series")
@@ -222,7 +222,7 @@ def pulsar_summary_plots(
                 outpath / f"{filename}{plotformat}", dpi=kwargs.get("dpi", 150)
             )
             summaryfiles[filename] = outpath / f"{filename}{plotformat}"
-            plt.close()
+            plt.close(specfig[-1])
 
             if isinstance(webpage, CWPage):
                 webpage.make_heading("Spectrogram", hsize=2, anchor="spectrogram")
@@ -238,7 +238,7 @@ def pulsar_summary_plots(
                 outpath / f"{filename}{plotformat}", dpi=kwargs.get("dpi", 150)
             )
             summaryfiles[filename] = outpath / f"{filename}{plotformat}"
-            plt.close()
+            plt.close(sfig[-1])
 
             if isinstance(webpage, CWPage):
                 webpage.make_heading(
@@ -261,7 +261,7 @@ def pulsar_summary_plots(
                     outputsuffix=outsuf,
                     outdir=outdir,
                     plotformat=plotformat,
-                    webpage=webpage[suf],
+                    webpage=webpage[suf] if isinstance(webpage, dict) else webpage,
                     **kwargs,
                 )
 
@@ -308,7 +308,7 @@ def pulsar_summary_plots(
             filename = f"posteriors_{pname}_{outsuf}"
             plot.savefig(outpath / f"{filename}{plotformat}", dpi=dpi)
             summaryfiles[filename] = outpath / f"{filename}{plotformat}"
-            plt.close()
+            plt.close(plot.fig)
 
             if isinstance(webpage, CWPage):
                 # add plots to webpage
@@ -381,18 +381,20 @@ def pulsar_summary_plots(
                     filename = f"posteriors_{pname}_{param}_{outsuf}"
                     plot.savefig(outpath / f"{filename}{plotformat}", dpi=dpi)
                     summaryfiles[filename] = outpath / f"{filename}{plotformat}"
-                    plt.close()
+                    plt.close(plot.fig)
 
                     if isinstance(webpage, CWPage):
                         # add individual posterior plots to webpage in 2 column grid
+                        rel_img = os.path.relpath(
+                            summaryfiles[filename], webpage.web_dir
+                        )
                         webpage.make_div(_class="col")
                         webpage.add_content(
-                            (
-                                f"<img src='{os.path.relpath(summaryfiles[filename], webpage.web_dir)}' "
-                                f"id='{filename}' alt='No image available' "
-                                "style='align-items:center; width:450px; cursor: pointer' "
-                                "class='mx-auto d-block'>\n"
-                            )
+                            f"<a href='{rel_img}' data-fancybox='gallery'>"
+                            f"<img src='{rel_img}' id='{filename}' "
+                            "alt='No image available' "
+                            "style='width:450px; max-width:100%; cursor:pointer' "
+                            "class='summary-img mx-auto d-block'></a>\n"
                         )
                         webpage.end_div()
 
@@ -446,63 +448,12 @@ def pulsar_summary_plots(
     return summaryfiles
 
 
-def copy_css_and_js_scripts(webdir: Union[str, Path]):
-    """
-    Copy CSS and js scripts from the PESummary package to the web directory.
-
-    Adapted from :meth:`~pesummary.core.webpage.main._WebpageGeneration.copy_css_and_js_scripts`.
-
-    Parameters
-    ----------
-    webdir: str, Path
-        The path to the location for the files to be copied.
-    """
-    import shutil
-
-    import pkg_resources
-
-    files_to_copy = []
-
-    path = Path(pkg_resources.resource_filename("pesummary", "core"))
-    webdir = Path(webdir)
-
-    scripts = (path / "js").glob("*.js")
-    for i in scripts:
-        if i.name in SCRIPTS_AND_CSS:
-            files_to_copy.append([i, webdir / "js" / i.name])
-
-    csss = (path / "css").glob("*.css")
-    for i in csss:
-        if i.name in SCRIPTS_AND_CSS:
-            files_to_copy.append([i, webdir / "css" / i.name])
-
-    for _dir in ["js", "css"]:
-        (webdir / _dir).mkdir(exist_ok=True, parents=True)
-
-    for ff in files_to_copy:
-        shutil.copy(ff[0], ff[1])
-
-        # remove offending unneccessary line from grab.js that causes it
-        # to break in this use case
-        if ff[0].name == "grab.js":
-            with open(ff[1], "r") as fp:
-                grab = fp.readlines()
-
-            with open(ff[1], "w") as fp:
-                for line in grab:
-                    if "if ( param == approximant ) {" not in line:
-                        if "var approx" in line:
-                            line = line.replace("el.innerHTML", "param")
-
-                        fp.write(line)
-
-
 def generate_power_spectrum(
     heterodyneddata: dict,
     time_average: str = "median",
     freq_average: str = "median",
     asd: bool = False,
-) -> Union[dict, dict]:
+) -> dict:
     """
     Extract the power spectral density at the frequencies of a set of analysed
     pulsars using their heterodyned data products.
@@ -577,7 +528,7 @@ def generate_power_spectrum(
                     heterodyneddata[psr][ff][det], (str, Path, HeterodynedData)
                 ):
                     if isinstance(heterodyneddata[psr][ff][det], HeterodynedData):
-                        het = heterodyneddata
+                        het = heterodyneddata[psr][ff][det]
                     else:
                         het = HeterodynedData.read(
                             heterodyneddata[psr][ff][det], bbminlength=np.inf
@@ -665,6 +616,7 @@ def plot_segments(segments: dict, outfile: Union[str, Path]):
 
     fig.tight_layout()
     fig.savefig(outfile, dpi=150)
+    plt.close(fig)
 
 
 def generate_summary_pages(**kwargs):
@@ -692,6 +644,8 @@ def generate_summary_pages(**kwargs):
     pulsars: list, str
         A list of pulsars to show. By default all pulsars analysed will be
         shown.
+    exclude_pulsars: list, str
+        A list of pulsars to exclude from the summary output. Default is None.
     upperlimitplot: bool
         Set to enable/disable production of plots of amplitude upper limits
         as a function of frequency. The default is True.
@@ -740,6 +694,12 @@ def generate_summary_pages(**kwargs):
         pulsars = kwargs.pop("pulsars", None)
         if isinstance(pulsars, str):
             pulsars = [pulsars]
+
+        exclude_pulsars = kwargs.pop("exclude_pulsars", [])
+        if isinstance(exclude_pulsars, str):
+            exclude_pulsars = [exclude_pulsars]
+        elif exclude_pulsars is None:
+            exclude_pulsars = []
 
         upperlimitplot = kwargs.pop("upperlimitplot", True)
         oddsplot = kwargs.pop("oddsplot", True)
@@ -968,12 +928,13 @@ def generate_summary_pages(**kwargs):
         fdot=fdots,
     )
 
-    # get only the requested pulsars
-    if pulsars:
+    # filter to requested / non-excluded pulsars
+    if pulsars or exclude_pulsars:
         rmidx = [
             i
             for i, psr in enumerate(ultable["PSRJ"])
-            if (psr not in pulsars or psr in exclude_pulsars)
+            if (pulsars and psr not in pulsars)
+            or (exclude_pulsars and psr in exclude_pulsars)
         ]
         if rmidx:
             ultable.remove_rows(rmidx)
@@ -1116,7 +1077,7 @@ def generate_summary_pages(**kwargs):
         # row containing this pulsar's results
         psrlink = (
             f'<a class="psr" '
-            f'href="../html/{psr}_{ldet}.html"><b color="#000000">{psr}</b></a>'
+            f'href="{psr}_{ldet}.html"><b color="#000000">{psr}</b></a>'
         )
         allresultstable[psrlink] = {}
 
@@ -1127,9 +1088,9 @@ def generate_summary_pages(**kwargs):
             htmlpage = make_html(outpath, psr, det, title=f"PSR {psr} ({det})")
             purl = f"{url}/html/{psr}_{det}.html"
             pages[psr][det] = open_html(
-                outpath / "html",
+                htmldir,
                 purl,
-                htmldir / htmlpage.stem,
+                htmlpage.stem,
                 label=f"{psr}_{det}",
             )
 
@@ -1426,8 +1387,7 @@ def generate_summary_pages(**kwargs):
 
                     ulplotfile = ulplotdir / f"{amp}_{det}.png"
                     fig.savefig(ulplotfile, dpi=200)
-
-                    plt.close()
+                    plt.close(fig)
 
                     ampulpage.insert_image(
                         os.path.relpath(ulplotfile, ampulpage.web_dir), width=1200
@@ -1459,9 +1419,9 @@ def generate_summary_pages(**kwargs):
 
             # create page
             oddstitle = f"odds_{det}"
-            _ = make_html(outpath, oddstitle, title=f"{oname} upper limits")
+            _ = make_html(outpath, oddstitle, title=f"Odds ({det})")
             oddshomeurl = f"{url}/{oddstitle}.html"
-            oddspage = open_html(outpath / "html", oddshomeurl, oddstitle, oddstitle)
+            oddspage = open_html(htmldir, oddshomeurl, oddstitle, oddstitle)
             oddspage.make_heading(
                 oname,
                 hsubtext=f"{det}",
@@ -1477,8 +1437,7 @@ def generate_summary_pages(**kwargs):
 
                 oddsplotfile = ulplotdir / f"odds_vs_snr_{det}.png"
                 fig.savefig(oddsplotfile, dpi=200)
-
-                plt.close()
+                plt.close(fig)
 
                 oddspage.insert_image(
                     os.path.relpath(oddsplotfile, oddspage.web_dir), width=1200
@@ -1489,8 +1448,7 @@ def generate_summary_pages(**kwargs):
 
             oddsplotfile = ulplotdir / f"odds_vs_freq_{det}.png"
             fig.savefig(oddsplotfile, dpi=200)
-
-            plt.close()
+            plt.close(fig)
 
             oddspage.insert_image(
                 os.path.relpath(oddsplotfile, oddspage.web_dir), width=1200
@@ -1514,43 +1472,38 @@ def generate_summary_pages(**kwargs):
 
     homepage.close()
 
-    # copy required CSS and js files
+    # write required CSS and JS assets
     copy_css_and_js_scripts(outpath)
 
     links = {
         "Home": "home.html",
         "Pulsars": homelinks["Pulsars"],
     }
-
-    # add nav bars and close results pages
     if ampulpages:
-        pages.update(ampulpages)
         links["Upper limit plots"] = homelinks["Upper limit plots"]
-
     if oddspages:
-        pages.update({"Odds": oddspages})
         links["Odds plots"] = homelinks["Odds plots"]
 
-    for psramp in pages:
+    # add navbars and close pulsar pages
+    for psr, det_pages in pages.items():
         curlinks = links.copy()
+        curlinks["Detector"] = {det: f"{psr}_{det}.html" for det in det_pages}
+        for det, page_obj in det_pages.items():
+            nbc = GW_OBSERVATORY_COLORS.get(det, "#777777")
+            page_obj.make_navbar(curlinks, background_color=nbc)
+            page_obj.close()
 
-        if psramp not in ampt and psramp != "Odds":
-            # individual detector pages
-            curlinks["Detector"] = {
-                det: f"{psramp}_{det}.html" for det in pages[psramp]
-            }
+    # add navbars and close upper-limit and odds pages
+    for det_pages in ampulpages.values():
+        for det, page_obj in det_pages.items():
+            nbc = GW_OBSERVATORY_COLORS.get(det, "#777777")
+            page_obj.make_navbar(links, background_color=nbc)
+            page_obj.close()
 
-        for det, p in pages[psramp].items():
-            if det in GW_OBSERVATORY_COLORS:
-                # set navbar colour based on the observatory
-                nbc = GW_OBSERVATORY_COLORS[det]
-            else:
-                nbc = "#777777"
-
-            # nav bar
-            p.make_navbar(curlinks, background_color=nbc)
-
-            p.close()
+    for det, page_obj in oddspages.items():
+        nbc = GW_OBSERVATORY_COLORS.get(det, "#777777")
+        page_obj.make_navbar(links, background_color=nbc)
+        page_obj.close()
 
     return ultable
 
