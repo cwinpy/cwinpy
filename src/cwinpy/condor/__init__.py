@@ -3,10 +3,7 @@ import fnmatch
 import os
 import shutil
 
-try:
-    from htcondor import Schedd, Submit
-except ModuleNotFoundError:
-    from htcondor2 import Schedd, Submit
+from htcondor2 import Schedd, Submit
 
 
 class CondorLayer:

@@ -50,12 +50,10 @@ def _is_htcondor_scitoken_local_issuer():
     """
     Test whether the machine being used is configured to use a local issuer
     or not. See `here <https://git.ligo.org/lscsoft/bilby_pipe/-/issues/304#note_1033251>`_
-    for where this logic comes from. This code is copied from bilby_pipe.
+    for where this logic comes from. This code is based on that from bilby_pipe.
     """
-    try:
-        from htcondor import param
-    except ModuleNotFoundError:
-        return True
+
+    from htcondor2 import param
 
     return param.get("LOCAL_CREDMON_ISSUER", None) is not None
 
