@@ -658,7 +658,7 @@ def plot_segments(segments: dict, outfile: Union[str, Path]):
     ax.set_xlabel("GPS Time (Epoch {0:d})".format(int(epoch)))
 
     for i, det in enumerate(segs):
-        label = "$T_\\mathrm{{obs}}$ = {0:.1f} d, {1:d}\% duty factor".format(
+        label = r"$T_\mathrm{{obs}}$ = {0:.1f} d, {1:d}\% duty factor".format(
             obs[det] / 86400.0, int(100 * (obs[det] / tot[det]))
         )
         ax.text(0.5 * (endtime - epoch), 0.34 + i, label, horizontalalignment="center")
@@ -1328,9 +1328,9 @@ def generate_summary_pages(**kwargs):
 
     ampulpages = {}
     ampt = {
-        "H0": "\(h_0\)",
-        "C21": "\(C_{21}\)",
-        "C22": "\(C_{22}\)",
+        "H0": r"\(h_0\)",
+        "C21": r"\(C_{21}\)",
+        "C22": r"\(C_{22}\)",
         "ELL": "Ellipticity",
         "SDRAT": "Spin-down ratio",
     }

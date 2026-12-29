@@ -897,7 +897,7 @@ class UpperLimitTable(QTable):
     }
 
     def __init__(self, resdir=None, **kwargs):
-        """
+        r"""
         Generate a table (as an :class:`astropy.table.QTable`) of upper limits
         on gravitational-wave amplitude parameters for a set of pulsars. This
         requires the path to a results directory which will be globbed for
@@ -1277,7 +1277,7 @@ class UpperLimitTable(QTable):
         self.add_index("PSRJ")
 
     def table_string(self, format="rst", **kwargs):
-        """
+        r"""
         Create a string version of the table in a paricular format. This should
         be an `ascii table format <https://docs.astropy.org/en/stable/io/ascii/index.html#supported-formats>`_.
         Additional keyword argumemts used by :meth:`astropy.table.Table.write`
@@ -1348,7 +1348,7 @@ class UpperLimitTable(QTable):
         return stringtab
 
     def plot(self, column, **kwargs):
-        """
+        r"""
         Create a publication quality plot of one set of results as a function
         of another, for example, the gravitational-wave amplitude :math:`h_0`
         as a function of signal frequency. By default the plot will consist of
