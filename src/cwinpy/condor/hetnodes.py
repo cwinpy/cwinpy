@@ -3,9 +3,9 @@ import os
 import re
 from math import ceil
 
-from configargparse import DefaultConfigFileParser
 from scitokens import SciToken
 
+from ..cwinpyargparser import CWInPyConfigFileParser
 from ..heterodyne.base import Heterodyne, frame_information
 from ..utils import relative_topdir
 from . import CondorLayer
@@ -476,7 +476,7 @@ class HeterodyneLayer(CondorLayer):
             )
 
             # write out the configuration files for each job
-            parseobj = DefaultConfigFileParser()
+            parseobj = CWInPyConfigFileParser()
             with open(configfile, "w") as fp:
                 fp.write(parseobj.serialize(config))
 
@@ -586,7 +586,7 @@ class MergeLayer(CondorLayer):
             "overwrite", section="merge", otype=bool, default=True
         )
 
-        parseobj = DefaultConfigFileParser()
+        parseobj = CWInPyConfigFileParser()
         with open(configfile, "w") as fp:
             fp.write(parseobj.serialize(configs))
 

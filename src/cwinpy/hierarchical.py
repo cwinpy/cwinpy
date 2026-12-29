@@ -574,10 +574,11 @@ class BoundedGaussianDistribution(BaseDistribution):
             (self.high - mu_arr) / sigma_arr,
             loc=mu_arr,
             scale=sigma_arr,
+            size=size,
             random_state=rng,
         )
 
-        return float(sample[0]) if size == 1 else sample
+        return float(np.asarray(sample).item()) if size == 1 else sample
 
 
 class ExponentialDistribution(BaseDistribution):

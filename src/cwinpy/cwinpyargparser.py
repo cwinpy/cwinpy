@@ -3,6 +3,7 @@ argument parser for cwinpy, copied from bilby_pipe.bilbyargparser, which itself
 was adapted from configargparse.ArgParser.
 """
 
+import io
 import os
 import re
 import sys
@@ -41,7 +42,7 @@ class DuplicateErrorDict(dict):
 
 class CWInPyArgParser(configargparse.ArgParser):
     """
-    The main entry point for command-line parsing
+    The main entry point for command-line parsing.
     """
 
     numbers = dict()
@@ -92,6 +93,24 @@ class CWInPyArgParser(configargparse.ArgParser):
             env_vars=env_vars,
         )
         return namespace, unknown_args
+
+    def serialize(self, items):
+        """
+        Convert a dictionary of items into a config file string.
+        """
+
+        stream = io.StringIO()
+        for key, value in items.items():
+            if isinstance(value, tuple) and len(value) == 2:
+                value, comment = value
+                comment = f"  # {comment}"
+            else:
+                comment = ""
+            if isinstance(value, list):
+                value = "[" + ", ".join(map(str, value)) + "]"
+            stream.write(f"{key} = {value}{comment}\n")
+
+        return stream.getvalue()
 
     def _preprocess_config_file_contents(self, args):
         """
