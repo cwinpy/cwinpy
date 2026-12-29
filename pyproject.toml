@@ -78,9 +78,7 @@ test = [
     "libstempo >= 2.4.6",
     "pytest >= 4.6",
     "pytest_socket",
-    "pytest-astropy",
     "pytest-cov",
-    "pytest-runner",
 ]
 # documentation
 docs = [
@@ -158,3 +156,6 @@ docs = { features = ["docs"], solve-group = "default" }
 
 [tool.pytest.ini_options]
 testpaths = ["src/cwinpy/test"]
+markers = [
+    "slow: mark test as slow to run (requires --run-slow)",
+]
