@@ -1938,7 +1938,9 @@ class Heterodyne:
 
                             # create interpolation function
                             k = (len(timesint) - 1) if len(timesint) < 4 else 3
-                            tckphase = splrep(timesint, phaseint, k=k)
+                            tckphase = splrep(
+                                timesint, phaseint.astype(np.float64), k=k
+                            )
                             hetphase = self.freqfactor * splev(
                                 data.times.value, tckphase
                             )
