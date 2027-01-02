@@ -41,29 +41,29 @@ classifiers = [
 # requirements
 requires-python = ">=3.10, <4"
 dependencies = [
-    "appdirs",
-    "arby",
+    "appdirs >= 1.4.4",
+    "arby >= 1.0.2",
     "astropy >= 6.1.0",
     "bilby >= 2.0.1",
-    "configargparse >=1.5.3",
+    "configargparse >= 1.5.3",
     "corner >= 2.2.1",
-    "dynesty",
+    "dynesty >= 2.1.0",
     "gwosc >= 0.5.4",
     "gwpy >= 2.1.2",
-    "healpy >=1.17.1",
+    "healpy >= 1.17.1",
     "htcondor >= 25.0.10",
     "lalsuite >= 7.23",
     "lintegrate >= 0.2.0",
     "matplotlib >= 3.6.0",
-    "numpy >=2.0.0,<2.4.0",
+    "numpy >= 2.0.0,<2.4.0",
     "psrqpy >= 1.1.7",
-    "requests",
-    "requests-pelican",
-    "scipy >=1.13.0",
-    "scitokens",
-    "seaborn",
-    "simpleeval",
-    "solar-system-ephemerides>=1.0.0",
+    "requests >= 2.31.0",
+    "requests-pelican >= 0.2.0",
+    "scipy >= 1.13.0",
+    "scitokens >= 1.7.0",
+    "seaborn >= 0.13.0",
+    "simpleeval >= 0.9.13",
+    "solar-system-ephemerides >= 1.0.0",
 ]
 
 dynamic = [
@@ -75,29 +75,28 @@ dynamic = [
 test = [
     "cweqgen >= 0.4.3",
     "libstempo >= 2.4.6",
-    "pytest >= 4.6",
-    "pytest_socket",
-    "pytest-cov",
+    "pytest >= 7.0",
+    "pytest-socket >= 0.6.0",
+    "pytest-cov >= 4.0.0",
 ]
 # documentation
 docs = [
-    "autodoc",
-    "myst-parser",
-    "nbsphinx",
-    "numpydoc >=1.5.0",
-    "pydata-sphinx-theme",
-    "sphinx >= 2.0",
-    "sphinx-design",
+    "myst-parser >= 2.0.0",
+    "nbsphinx >= 0.9.0",
+    "numpydoc >= 1.5.0",
+    "pydata-sphinx-theme >= 0.14.0",
+    "sphinx >= 6.0",
+    "sphinx-design >= 0.5.0",
     "sphinxcontrib-images >= 0.9.1",
-    "sphinxcontrib-programoutput",
+    "sphinxcontrib-programoutput >= 0.17",
 ]
 # development
 dev = [
-    "black",
+    "black >= 23.0.0",
     "codespell >= 1.3.0",
-    "isort",
-    "flake8",
-    "pre-commit",
+    "isort >= 5.12.0",
+    "flake8 >= 6.0.0",
+    "pre-commit >= 3.0.0",
 ]
 
 [project.urls]
