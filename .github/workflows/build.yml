@@ -1,46 +1,123 @@
-# This workflow to run the test suite for CWInPy
+# Run the CWInPy test suite using pixi and uv
 
 name: build
 
 on:
   push:
     branches: [ master ]
+    tags: [ '*' ]
   pull_request:
     branches: [ master ]
 
 jobs:
-  build:
+  uv_lock:
+    name: Lock minimum dependencies
+    runs-on: ubuntu-latest
+    env:
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
+      - name: Set up Pixi
+        uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          run-install: false
+
+      - name: Generate pixi.lock and lowest-direct uv.lock
+        run: |
+          pixi add --frozen python=${PYTHON_VERSION} uv
+          pixi install
+          pixi run uv venv --python .pixi/envs/default/bin/python --system-site-packages
+          pixi run uv lock --resolution lowest-direct
+
+      - name: Upload lockfiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: lockfiles
+          path: |
+            pixi.lock
+            uv.lock
+          retention-days: 7
+
+  build:
+    name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - python-version: 3.9
-            container: containers.ligo.org/cwinpy/cwinpy-containers/cwinpyci-python39
-          - python-version: 3.10
-            container: containers.ligo.org/cwinpy/cwinpy-containers/cwinpyci-python310
-          - python-version: 3.11
-            container: containers.ligo.org/cwinpy/cwinpy-containers/cwinpyci-python311
+        python-version:
+          - "3.10"
+          - "3.11"
+          - "3.12"
+          - "3.13"
 
-    container: ${{ matrix.container }}
     steps:
-    - name: Checkout
-      uses: actions/checkout@v3
-      with:
-        fetch-depth: 0
-    - name: Install CWInPy
-      run: |
-        # install in editable mode due to Cython files https://stackoverflow.com/a/48331262/1862861
-        python -m pip install -e .
-    - name: Run test suite
-      run: |
-        pytest --cov=cwinpy
-    - name: Run codecov
-      run: |
-        codecov
-    - name: Full coverage
-      if: startsWith(github.ref, 'refs/tags')
-      run: |
-        # include all test for a release
-        pytest --cov=cwinpy --run-slow
-        codecov
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Pixi
+        uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          run-install: false
+
+      - name: Install dependencies and CWInPy
+        run: |
+          pixi add python=${{ matrix.python-version }} --frozen
+          pixi install
+          pixi run pip install -e .
+          pixi list --fields name,version,build,kind
+
+      - name: Run test suite
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          pixi run pytest --cov=cwinpy --cov-report=xml:coverage.xml --junit-xml=junit.xml -ra
+
+      - name: Run full test suite (release tags)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          pixi run pytest --cov=cwinpy --cov-report=xml:coverage.xml --junit-xml=junit.xml --run-slow -ra
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          fail_ci_if_error: false
+
+  build_min:
+    name: Python 3.11 (locked)
+    runs-on: ubuntu-latest
+    needs: [ uv_lock ]
+    env:
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download lockfiles
+        uses: actions/download-artifact@v4
+        with:
+          name: lockfiles
+
+      - name: Set up Pixi
+        uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          run-install: false
+
+      - name: Install dependencies and CWInPy
+        run: |
+          pixi add --frozen python=${PYTHON_VERSION} uv
+          pixi install
+          pixi run pip install -e .
+          pixi list --fields name,version,build,kind
+
+      - name: Run test suite
+        run: |
+          pixi run pytest --cov=cwinpy --cov-report=xml:coverage.xml --junit-xml=junit.xml -ra
