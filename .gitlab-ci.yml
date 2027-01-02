@@ -27,6 +27,7 @@ include:
   - component: git.ligo.org/components/dependency-scanning/main@~latest
     inputs:
       job_name: dependency_scanning
+      disabled_resolution_jobs: "python"
 
 # -- Dependency scanning
 
